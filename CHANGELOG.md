@@ -23,6 +23,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Script steps no longer fail with "Argument list too long" on Linux once earlier stages' output passes 128 KiB. Every step gets `ARMATURE_CONTEXT_FILE`, a private temp file with the context JSON, and `ARMATURE_CONTEXT` stays inline only up to 64 KiB. A `with:` over 64 KiB arrives through `ARMATURE_WITH_FILE`, which `armature tool` reads.
 
+### Added
+
+- **Resident rule fields and signals.** A resident webhook rule's `inputs`
+  now declare up to 8 scalar fields (`$.path` only) that reach the turn as
+  `_event.fields`, merged over the batch with the newest value winning, and
+  a rule's `signal: <name>` enqueues a named signal so `close_on` closes the
+  instance with no turn and asks its running turn to stop. The rule form
+  sets both and keeps them through a save.
+
 ## [0.11.0] - 2026-11-05
 
 ### Added
