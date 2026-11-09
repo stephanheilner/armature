@@ -16,8 +16,11 @@ adapters:
         connection: {type: string}
   create:
     description: >-
-      Create an issue in the Jira project the project's jira.project setting names. Only these fields go out; the
-      summary and description are plain text. Returns the issue's key and link.
+      Create an unassigned issue in the backlog of the Jira project the project's jira.project setting names. Only
+      these fields go out, and the summary and description are plain text. link relates it to another issue of the
+      same project. Only an issue with a crash label (crashlytics-, asc-crash-, asc-hang-, or asc-launch- and an id)
+      gets the components the jira.components setting names. A crash label already on an open issue, or filed in
+      the last 20 hours, files nothing. Returns the issue's key and link.
     cmd: armature tool jira.create
     writes: true
     params:
@@ -29,6 +32,28 @@ adapters:
         summary: {type: string, minLength: 1}
         description: {type: string}
         labels: {type: array, maxItems: 10, items: {type: string, pattern: '^[A-Za-z0-9_.-]{1,50}$'}}
+        link: {type: string, pattern: '^([A-Z][A-Z0-9]+-[0-9]+)?$'}
+        connection: {type: string}
+  search:
+    description: >-
+      Every issue in the project's Jira project that carries any of labels, each a crash label or a crash-watch
+      marker, with its status, resolution, labels, and the pull requests its comments say were merged. A search of
+      markers alone reads only labels. created narrows it to issues created before today or today, in the Jira
+      account's time zone. Without max_results, a search with more issues than it can read, or a failed or
+      malformed answer, fails the step. max_results asks for at most that many.
+    cmd: armature tool jira.search
+    writes: false
+    params:
+      type: object
+      required: [labels]
+      additionalProperties: false
+      properties:
+        labels:
+          type: array
+          maxItems: 1000
+          items: {type: string, pattern: '^((crashlytics|asc-crash|asc-hang|asc-launch)-[A-Za-z0-9]{1,40}|crash-watch(-[a-z]{1,20})?)$'}
+        max_results: {type: integer, minimum: 1, maximum: 100}
+        created: {type: string, enum: [before_today, today]}
         connection: {type: string}
   get-issue:
     description: >-

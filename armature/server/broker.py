@@ -100,6 +100,8 @@ PR_PUSH_CAP = 6
 FIX_PINNED = ("github.push", "github.open-pr", "github.delete-branch")
 FIX_PR_CAP_KEY = "insights.fix_daily_pr_cap"
 DEFAULT_FIX_PR_CAP = 2
+# The same crash label is refused this long. Shorter than a day, so a daily schedule's next run is never refused.
+CRASH_WINDOW = timedelta(hours=20)
 
 _minted: dict[str, list[tuple[str, str, httpx.BaseTransport | None]]] = {}
 _minted_lock = threading.Lock()
@@ -363,7 +365,7 @@ def _target(params: dict[str, Any]) -> str | None:
 
 def _context(conn: Connection, keyring: Keyring, public_url: str, run: Any, job: Any, grant: Grant, kind: str,
              params: dict[str, Any], now: datetime, transport: httpx.BaseTransport | None,
-             tool: str | None = None) -> Call:
+             tool: str | None = None, optional: bool = False) -> Call:
     owner, project_id = None, job.project_id
     if kind == NONE:
         return Call(run_id=run.id, step_id=grant.step, connection=None, creds={}, now=now,
@@ -378,6 +380,10 @@ def _context(conn: Connection, keyring: Keyring, public_url: str, run: Any, job:
         row = connections.resolve(conn, team_id=job.team_id, project_id=project_id, kind=kind,
                                   name=params.get("connection"), owner=owner)
     except connections.ConnError as exc:
+        if optional and exc.status == 404:
+            return Call(run_id=run.id, step_id=grant.step, connection=None, creds={}, now=now,
+                        run_url=f"{public_url}/#/run/{run.id}", project_id=project_id, transport=transport,
+                        team_id=job.team_id)
         raise BrokerError(409, exc.message) from exc
     if row.state != "ok":
         raise BrokerError(409, f"Connection {row.name} is not verified. Verify it first.")
@@ -482,6 +488,59 @@ def _settle(engine: Engine, row_id: str, outcome: str, detail: dict[str, Any] | 
         conn.execute(update(tool_calls).where(tool_calls.c.id == row_id).values(outcome=outcome, detail=detail))
 
 
+def _create_policy(conn: Connection, job: Any) -> dict[str, Any]:
+    """The project's Jira components for a crash issue. A malformed value is refused, not dropped."""
+    components = setting(conn, jira_tools.COMPONENTS_KEY, job.team_id, job.project_id)
+    if components is not None and (not isinstance(components, list) or not all(
+            isinstance(c, str) and 0 < len(c) <= 255 for c in components)):
+        raise BrokerError(409, f"The {jira_tools.COMPONENTS_KEY} setting must be a list of component names.")
+    return {"components": components or []}
+
+
+def _crash_label(params: dict[str, Any]) -> str | None:
+    return next(iter(jira_tools.crash_labels(params)), None)
+
+
+def _crash_create(engine: Engine, grant: Grant, job: Any, spec: Any, ctx: Call, params: dict[str, Any], label: str,
+                  now: datetime, ip: str | None) -> dict[str, Any]:
+    """jira.create for a crash: admitted under the project's lock against the same label filed in the window, and
+    recorded before the POST, so two runs can't both file one crash before Jira's search sees either."""
+    call_id = new_id()
+    with github_tools.key_lock(f"crash:{job.project_id}"), engine.begin() as conn:
+        conn.execute(select(projects.c.id).where(projects.c.id == job.project_id).with_for_update())
+        filed = conn.execute(select(func.count()).select_from(tool_calls).where(
+            tool_calls.c.tool == "jira.create", tool_calls.c.mode == "live", tool_calls.c.outcome != "refused",
+            tool_calls.c.project_id == job.project_id, tool_calls.c.target == label,
+            tool_calls.c.created_at >= now - CRASH_WINDOW)).scalar_one()
+        if filed:
+            refusal = f"{label} was already filed today"
+            _write(conn, grant, job, "jira.create", "live", "refused", label, {"reason": refusal}, now, ip)
+            return {"issue": None, "created": False, "reason": refusal}
+        _write(conn, grant, job, "jira.create", "live", "approved", label, None, now, ip, call_id)
+    try:
+        result = spec.run(ctx, params)
+    except ToolError as exc:
+        _settle_crash(engine, grant, job, call_id, label, "refused", {"error": exc.message}, ip)
+        raise BrokerError(exc.status, exc.message) from exc
+    except VendorError as exc:
+        # Jira's 4xx created nothing, so the label stays free. A timeout or 5xx may have created the issue.
+        refused = exc.status is not None and 400 <= exc.status < 500
+        _settle_crash(engine, grant, job, call_id, label, "refused" if refused else "failed",
+                      {"error": str(exc), "status": exc.status}, ip)
+        raise BrokerError(502, str(exc)) from exc
+    created = result.get("created") is True
+    _settle_crash(engine, grant, job, call_id, label, "ok" if created else "refused",
+                  {"issue": result.get("issue")} if created else {"reason": result.get("reason")}, ip)
+    return result
+
+
+def _settle_crash(engine: Engine, grant: Grant, job: Any, call_id: str, label: str, outcome: str,
+                  detail: dict[str, Any], ip: str | None) -> None:
+    _settle(engine, call_id, outcome, detail)
+    with engine.begin() as conn:
+        _audit(conn, grant, job, "jira.create", "live", outcome, label, ip)
+
+
 def _redacted(value: Any) -> Any:
     value = ingest.redact(value, ())
     if isinstance(value, str):
@@ -500,10 +559,15 @@ def _record(engine: Engine, grant: Grant, job: Any, tool: str, mode: str, outcom
 
 
 def _write(conn: Connection, grant: Grant, job: Any, tool: str, mode: str, outcome: str, target: str | None,
-           detail: dict[str, Any] | None, now: datetime, ip: str | None) -> None:
-    conn.execute(insert(tool_calls).values(id=new_id(), run_id=grant.run_id, team_id=job.team_id,
+           detail: dict[str, Any] | None, now: datetime, ip: str | None, call_id: str | None = None) -> None:
+    conn.execute(insert(tool_calls).values(id=call_id or new_id(), run_id=grant.run_id, team_id=job.team_id,
                                            project_id=job.project_id, step_id=grant.step, tool=tool, mode=mode,
                                            outcome=outcome, target=target, detail=detail, created_at=now))
+    _audit(conn, grant, job, tool, mode, outcome, target, ip)
+
+
+def _audit(conn: Connection, grant: Grant, job: Any, tool: str, mode: str, outcome: str, target: str | None,
+           ip: str | None) -> None:
     audit.record(conn, action="tool.call", actor_id=None, team_id=job.team_id, target_kind="run",
                  target_id=grant.run_id, detail={"tool": tool, "step": grant.step, "mode": mode,
                                                  "outcome": outcome, "target": target}, ip=ip)
@@ -544,9 +608,13 @@ def call_tool(engine: Engine, keyring: Keyring, *, public_url: str, token: Any, 
         raise BrokerError(404, f"{tool} has no broker call. Git asks for its credential itself.")
     params = _checked(tool, params)
     target = _target(params)
+    crash = _crash_label(params) if tool == "jira.create" else None
+    if crash:
+        target = crash
     with engine.connect() as conn:
         run, job = _run_job(conn, grant.run_id)
-        ctx = _context(conn, keyring, public_url, run, job, grant, spec.kind, params, now, transport, tool)
+        ctx = _context(conn, keyring, public_url, run, job, grant, spec.kind, params, now, transport, tool,
+                       spec.optional)
         ctx.engine = engine
         # A test run in stub mode replays recorded outputs, so it reads nothing for real either.
         any_dry = _dry(conn, run, job)
@@ -558,8 +626,10 @@ def call_tool(engine: Engine, keyring: Keyring, *, public_url: str, token: Any, 
         elif tool == "github.open-pr":
             # A self-heal fix was rated as a patch, so its pull request opens from the commit its push sent.
             ctx.policy = {"head_sha": marks._approved_commit(conn, run.id) if heal else run.head_sha}
-        elif tool in ("jira.create", "review.context"):
+        elif tool in ("jira.create", "jira.search", "review.context"):
             ctx.policy = {"project": setting(conn, jira_tools.PROJECT_KEY, job.team_id, job.project_id)}
+            if crash:
+                ctx.policy.update(_create_policy(conn, job))
         held = (tool == "github.open-pr" or (heal and tool == "github.push")) \
             and not marks.may_open(conn, run.id, gated=heal)
         arm_id = _arm(run)
@@ -582,6 +652,8 @@ def call_tool(engine: Engine, keyring: Keyring, *, public_url: str, token: Any, 
         shown = _redacted(params)
         _record(engine, grant, job, tool, "dry", "ok", target, {"params": shown}, now, ip)
         return {"dry_run": True, "tool": tool, "params": shown}
+    if crash:
+        return _crash_create(engine, grant, job, spec, ctx, params, crash, now, ip)
     reserved = _admit_open(engine, grant, job, target, ctx.project_id, now, ip) \
         if heal and tool == "github.open-pr" else None
     try:

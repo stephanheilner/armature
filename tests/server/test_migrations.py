@@ -1327,3 +1327,34 @@ def test_0038_threads_issue_runs_and_their_handoffs_and_leaves_the_rest(db_url):
             assert conn.execute(select(runs.c.thread).where(runs.c.id == ids["fix"])).scalar() == "MEM-9"
     finally:
         engine.dispose()
+
+
+def test_0039_allows_gcp_and_app_store_connections_and_downgrade_drops_them(db_url):
+    from alembic import command
+
+    from armature.server.db import alembic_config
+    from armature.server.db.schema import connections, projects
+    migrate(db_url)
+    team, project = new_id(), new_id()
+    engine = make_engine(db_url)
+    row = {"id": new_id(), "team_id": team, "project_id": project, "scope": project, "kind": "gcp", "name": "gcp",
+           "state": "unverified", "created_at": utcnow(), "updated_at": utcnow()}
+    try:
+        with engine.begin() as conn:
+            conn.execute(insert(teams).values(id=team, name="own", created_at=utcnow()))
+            conn.execute(insert(projects).values(id=project, team_id=team, name="app", created_at=utcnow()))
+            conn.execute(insert(connections).values(**row))
+            conn.execute(insert(connections).values(**{**row, "id": new_id(), "kind": "appstore", "name": "asc"}))
+            conn.execute(insert(connections).values(**{**row, "id": new_id(), "kind": "slack", "name": "chat"}))
+    finally:
+        engine.dispose()
+    command.downgrade(alembic_config(db_url), "0038")
+    engine = make_engine(db_url)
+    try:
+        with engine.begin() as conn:
+            assert conn.execute(text("SELECT kind FROM connections")).scalars().all() == ["slack"]
+            for kind in ("gcp", "appstore"):
+                with pytest.raises(CHECK_FAILED), conn.begin_nested():
+                    conn.execute(insert(connections).values(**{**row, "id": new_id(), "kind": kind, "name": "again"}))
+    finally:
+        engine.dispose()

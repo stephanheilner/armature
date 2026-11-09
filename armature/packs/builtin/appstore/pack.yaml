@@ -1,0 +1,27 @@
+name: appstore
+version: 1.0.0
+description: >-
+  App Store Connect through the project's App Store Connect connection. Calls run on the server, so no step holds
+  the API key, and they read only frames, exception types, versions, counts, and dates.
+adapters:
+  clusters:
+    description: >-
+      The connection's app's TestFlight crash submissions of the last days days, grouped by exception type and first
+      app-owned frame, each group with at least min_submissions submissions (1 by default) and labeled asc-crash-
+      and a hash. Then the hang and launch diagnostic signatures of the builds of its 3 newest App Store versions
+      with a weight of at least min_weight percent (5 by default), labeled asc-hang- or asc-launch- and a hash.
+      Every page is read, in the cluster shape crashlytics/clusters returns. A list with more pages than the tool
+      reads fails the step.
+      With no App Store Connect connection, connected is false and there are no clusters. A failed call fails the
+      step.
+    cmd: armature tool appstore.clusters
+    writes: false
+    timeout: 300
+    params:
+      type: object
+      additionalProperties: false
+      properties:
+        days: {type: integer, minimum: 1, maximum: 30}
+        min_submissions: {type: integer, minimum: 1, maximum: 1000}
+        min_weight: {type: number, minimum: 0, maximum: 100}
+        connection: {type: string}

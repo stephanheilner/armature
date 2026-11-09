@@ -50,7 +50,11 @@ SLACK_KEYS = ("channel", "text", "thread_ts", "unfurl_links", "unfurl_media")
 CONNECTIONS = {
     "slack": ({"bot_token": "xoxb-harness"}, {}),
     "jira": ({"api_token": "jira-harness"}, {"site_url": SITE, "email": "bot@familysearch.test"}),
+    "github_app": ({}, {"auth": "gh_cli", "api_base": "https://api.github.com"}),
+    "gcp": ({"service_account_json": "{}"}, {"project_id": "crash-harness", "dataset": "firebase_crashlytics",
+                                             "table": "org_familysearch_tree_IOS"}),
 }
+JIRA_ACCOUNT = "acct-harness"
 
 
 @dataclass
@@ -63,6 +67,7 @@ class Replay:
     replies: list[str] = field(default_factory=list)
     effects: list[dict[str, Any]] = field(default_factory=list)
     result: dict[str, Any] | None = None
+    outputs: dict[str, Any] = field(default_factory=dict)
 
 
 def fixtures(workflow: str) -> list[Path]:
@@ -140,7 +145,7 @@ def _run(body: str, bundle: dict[str, str], inputs: dict[str, Any], tmp: Path, m
     harness = Harness(load_spec(path, vars=inputs), session_dir=tmp / "session", traces_db=tmp / "traces.db",
                       use_cache=False)
     try:
-        asyncio.run(harness.run(inputs))
+        out.outputs = asyncio.run(harness.run(inputs))
     except GateSuspended as paused:
         out.paused = paused.stage.id
 
@@ -189,21 +194,26 @@ def _tool(vendor: Vendors, call: dict[str, Any], out: Replay) -> dict[str, Any]:
         out.replies.append(params["text"])
         return {"posted": True}
     tool = registry()[call["tool"]]
-    creds, config = CONNECTIONS[tool.kind]
+    # A tool whose connection is optional runs with none when the harness has no connection of its kind.
+    creds, config = CONNECTIONS.get(tool.kind) or ({}, None)
     if call["tool"] == "slack.post":
         vendor.slack = {"ok": True, "channel": params["channel"], "ts": SLACK_TS}
-    ctx = Call(run_id="dry-run", step_id=call["step"], connection=SimpleNamespace(config=config, identity={}),
+    ctx = Call(run_id="dry-run", step_id=call["step"],
+               connection=None if config is None else SimpleNamespace(
+                   id="harness", config=config, identity={"account_id": JIRA_ACCOUNT} if tool.kind == "jira" else {}),
                creds=creds, now=datetime.now(UTC), transport=httpx.MockTransport(vendor),
-               policy={"project": JIRA_PROJECT} if call["tool"] == "jira.create" else {})
+               policy={"project": JIRA_PROJECT} if call["tool"] in ("jira.create", "jira.search") else {})
     return tool.run(ctx, params)
 
 
 def run_stored(engine, workflow_id: str, inputs: dict[str, Any], tmp: Path, monkeypatch,
-               agents: dict[str, Any] | None = None, pause: bool = False) -> Replay:
-    """Run one stored workflow as a trigger with no delivery would, such as a schedule or a poll."""
+               agents: dict[str, Any] | None = None, pause: bool = False, vendor: Vendors | None = None,
+               out: Replay | None = None) -> Replay:
+    """Run one stored workflow as a trigger with no delivery would, such as a schedule or a poll. Pass ``out`` to
+    keep the calls of a run that fails."""
     monkeypatch.setattr(vendors, "resolve_host", lambda host: ["140.82.112.5"])
-    vendor = Vendors()
-    out = Replay()
+    vendor = vendor or Vendors()
+    out = out if out is not None else Replay()
     row, body, bundle = _workflow(engine, workflow_id)
     out.runs.append((row.name, row.project_id))
     _run(body, bundle, inputs, tmp / "run-0", monkeypatch, vendor, agents or {}, out, pause)

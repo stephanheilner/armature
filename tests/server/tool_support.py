@@ -31,8 +31,10 @@ STEPS = {"review": "github/post-review", "comment": "github/pr-comment", "check"
          "decisions": "review/decisions", "pushable": "review/pushable", "create": "jira/create",
          "read": "jira/get-issue", "permission": "github/permission", "diff": "github/pr-diff",
          "context": "review/context", "record_risk": "review/record-risk", "record_post": "review/record-post",
-         "record_mark": "review/record-mark", "is_marked": "review/is-marked", "plain": "local/thing",
-         "branch_review": "review/record-branch-review", "branch_mark": "review/record-branch-mark"}
+         "record_mark": "review/record-mark", "is_marked": "review/is-marked",
+         "branch_review": "review/record-branch-review", "branch_mark": "review/record-branch-mark",
+         "search": "jira/search", "clusters": "crashlytics/clusters", "contains": "github/release-contains",
+         "appstore": "appstore/clusters", "plain": "local/thing"}
 BODY = "name: tools\nstages:\n" + "".join(f"  - id: {step}\n    adapter: {ref}\n" for step, ref in STEPS.items())
 
 
@@ -73,10 +75,27 @@ class Vendors:
         self.pull_list: list[dict] | None = None
         self.compares: dict[str, dict | int] = {}
         self.gets: dict[str, dict] = {}
+        self.bigquery: dict = {"jobComplete": True, "schema": {"fields": []}, "rows": []}
+        # Later pages of the query by page token, as GET /queries/{job} answers them.
+        self.bigquery_pages: dict[str, dict] = {}
+        self.jira_found: list[dict] = []
+        self.tags: dict[str, dict] = {}
+        self.fix_prs: dict[int, dict] = {}
+        self.branch_fixes: dict[str, list[dict]] = {}
+        # App Store Connect: builds as id, version, uploaded; App Store versions as id, version, build, uploaded;
+        # crash submissions as id, created, comment, build, log; each released build's diagnostic signatures, where
+        # any other build answers 404 as Apple does; and each signature's logs.
+        self.asc_app = {"name": "Family Tree", "bundleId": "org.familysearch.tree"}
+        self.asc_builds: list[dict] = []
+        self.asc_versions: list[dict] = []
+        self.asc_page: int | None = None
+        self.asc_submissions: list[dict] = []
+        self.asc_signatures: dict[str, list[dict]] = {}
+        self.asc_logs: dict[str, dict] = {}
 
     def writes(self, method: str | None = None) -> list[httpx.Request]:
         return [r for r in self.requests if r.method != "GET" and (method is None or r.method == method)
-                and not r.url.path.endswith("/access_tokens")]
+                and not r.url.path.endswith(("/access_tokens", "/queries")) and r.headers.get("host") != "oauth2.googleapis.com"]
 
     def body(self, request: httpx.Request) -> dict:
         return json.loads(request.content or b"{}")
@@ -90,6 +109,42 @@ class Vendors:
         path, method = request.url.path, request.method
         if any(path.endswith(f) for f in self.fail):
             return httpx.Response(502, text="upstream body that must not leak")
+        if path == "/token" and request.headers.get("host") == "oauth2.googleapis.com":
+            return httpx.Response(200, json={"access_token": "ya29.harness", "expires_in": 3599})
+        if re.fullmatch(r"/bigquery/v2/projects/[^/]+/queries", path):
+            return httpx.Response(200, json=self.bigquery)
+        if re.fullmatch(r"/bigquery/v2/projects/[^/]+/queries/[^/]+", path):
+            page = self.bigquery_pages.get(self.query(request).get("pageToken", ""))
+            return httpx.Response(200, json=page) if page else httpx.Response(404)
+        if path == "/rest/api/3/search/jql":
+            query = self.query(request)
+            jql = query.get("jql", "")
+            asked = set(re.findall(r'"([^"]+)"', jql))
+            found = [i for i in self.jira_found if asked & set((i.get("fields") or {}).get("labels") or [])] \
+                if asked else self.jira_found
+            # An issue with a "today" field was created today, as startOfDay() sees it.
+            if "created >= startOfDay()" in jql:
+                found = [i for i in found if (i.get("fields") or {}).get("today")]
+            elif "created < startOfDay()" in jql:
+                found = [i for i in found if not (i.get("fields") or {}).get("today")]
+            start, size = int(query.get("nextPageToken") or 0), int(query.get("maxResults") or 50)
+            more = start + size < len(found)
+            return httpx.Response(200, json={"issues": found[start:start + size], "isLast": not more,
+                                             **({"nextPageToken": str(start + size)} if more else {})})
+        if request.headers.get("host") == "api.appstoreconnect.apple.com":
+            return self._appstore(request, path)
+        found = re.fullmatch(r"/repos/[^/]+/[^/]+/compare/[0-9a-f]{40}\.\.\.(.+)", path)
+        if found and found.group(1) in self.tags:
+            return httpx.Response(200, json={"behind_by": self.tags[found.group(1)]["behind_by"]})
+        found = re.fullmatch(r"/repos/[^/]+/[^/]+/commits/([^/]+)", path)
+        if found and found.group(1) in self.tags:
+            return httpx.Response(200, json={"commit": {"committer": {"date": self.tags[found.group(1)]["date"]}}})
+        found = re.fullmatch(r"/repos/[^/]+/[^/]+/pulls/(\d+)", path)
+        if found and int(found.group(1)) in self.fix_prs:
+            return httpx.Response(200, json=self.fix_prs[int(found.group(1))])
+        if re.fullmatch(r"/repos/[^/]+/[^/]+/pulls", path) and self.query(request).get("state") == "closed":
+            head = self.query(request).get("head", "").split(":", 1)[-1]
+            return httpx.Response(200, json=self.branch_fixes.get(head, []))
         if path == "/app/installations/7/access_tokens":
             self.minted += 1
             return httpx.Response(201, json={"token": f"ghs_minted{self.minted:032d}",
@@ -215,6 +270,58 @@ class Vendors:
                 return httpx.Response(200, json={"data": {"commentCreate": {"success": True}}})
             if "issueUpdate" in query:
                 return httpx.Response(200, json={"data": {"issueUpdate": {"success": True}}})
+        return httpx.Response(404)
+
+    def _appstore(self, request: httpx.Request, path: str) -> httpx.Response:
+        if path == "/v1/builds":
+            return httpx.Response(200, json={
+                "data": [{"type": "builds", "id": b["id"], "attributes": {"uploadedDate": b["uploaded"]},
+                          "relationships": {"preReleaseVersion": {"data": {"type": "preReleaseVersions",
+                                                                           "id": f"v-{b['version']}"}}}}
+                         for b in self.asc_builds],
+                "included": [{"type": "preReleaseVersions", "id": f"v-{v}", "attributes": {"version": v}}
+                             for v in dict.fromkeys(b["version"] for b in self.asc_builds)]})
+        if re.fullmatch(r"/v1/apps/\d+/appStoreVersions", path):
+            return httpx.Response(200, json={
+                "data": [{"type": "appStoreVersions", "id": v["id"],
+                          "attributes": {"versionString": v["version"], "appStoreState": "READY_FOR_SALE"},
+                          **({"relationships": {"build": {"data": {"type": "builds", "id": v["build"]}}}}
+                             if v.get("build") else {})} for v in self.asc_versions],
+                "included": [{"type": "builds", "id": v["build"], "attributes": {"uploadedDate": v["uploaded"]}}
+                             for v in self.asc_versions if v.get("build")]})
+        if re.fullmatch(r"/v1/apps/\d+/betaFeedbackCrashSubmissions", path):
+            start = int(self.query(request).get("cursor") or 0)
+            size = self.asc_page or len(self.asc_submissions) or 1
+            more = start + size < len(self.asc_submissions)
+            return httpx.Response(200, json={"data": [
+                {"type": "betaFeedbackCrashSubmissions", "id": s["id"],
+                 "attributes": {"createdDate": s["created"], "comment": "Mail me at tester@example.com",
+                                "email": "tester@example.com"},
+                 "relationships": {"build": {"data": {"type": "builds", "id": s["build"]}}}}
+                for s in self.asc_submissions[start:start + size]],
+                "links": {"next": f"https://api.appstoreconnect.apple.com{path}?cursor={start + size}"} if more
+                else {}})
+        found = re.fullmatch(r"/v1/betaFeedbackCrashSubmissions/([^/]+)/crashLog", path)
+        if found:
+            log = next(s["log"] for s in self.asc_submissions if s["id"] == found.group(1))
+            return httpx.Response(200, json={"data": {"type": "betaCrashLogs", "id": "log",
+                                                      "attributes": {"logText": log}}})
+        found = re.fullmatch(r"/v1/builds/([^/]+)/diagnosticSignatures", path)
+        if found:
+            kind = self.query(request).get("filter[diagnosticType]")
+            if found.group(1) not in self.asc_signatures:
+                return httpx.Response(404, json={"errors": [{"code": "NOT_FOUND"}]})
+            if kind not in ("HANGS", "LAUNCHES", "DISK_WRITES"):
+                return httpx.Response(400)
+            return httpx.Response(200, json={"data": [
+                {"type": "diagnosticSignatures", "id": d["id"], "attributes": {
+                    "diagnosticType": d["type"], "signature": d["signature"], "weight": d["weight"]}}
+                for d in self.asc_signatures[found.group(1)] if d["type"] == kind]})
+        found = re.fullmatch(r"/v1/diagnosticSignatures/([^/]+)/logs", path)
+        if found:
+            return httpx.Response(200, json=self.asc_logs.get(found.group(1), {"productData": []}))
+        if re.fullmatch(r"/v1/apps/\d+", path):
+            return httpx.Response(200, json={"data": {"type": "apps", "id": "885982973", "attributes": self.asc_app}})
         return httpx.Response(404)
 
     def query(self, request: httpx.Request) -> dict:

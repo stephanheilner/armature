@@ -472,6 +472,146 @@ Steps:
 5. TODO, no replacement yet: ops' `push` mode, which pushed to the pull
    request's own branch.
 
+## crash-watch
+
+New on the platform, with no ops job to replace. Import it into
+`familysearch/mobile-ios` or `familysearch/android-tree`, since the import
+refuses any other repository. Each morning it files every new or regressed
+crash of the Tree iOS or Tree Android app as a MEMTEMDIS Defect. Each one is
+unassigned and in no sprint, so bug-triage's poll (`assignee is EMPTY AND
+sprint is EMPTY`) picks it up, judges it, and routes it to the repository.
+
+Both projects run the same workflow body, with these values per platform:
+
+| Value | Tree iOS | Tree Android |
+| --- | --- | --- |
+| Crashlytics table | `org_familysearch_tree_IOS` | `org_familysearch_mobile_ANDROID` |
+| Jira component | `Mobile iOS` | `Android` |
+| Release tag | `familytree_<version>` | `<version>`, such as `5.5.1-RC1` |
+| App Store Connect | TestFlight crashes, hangs, and launches | none |
+| Marker label | `crash-watch-ios` | `crash-watch-android` |
+
+The workflow has these parts, and no model sees crash data:
+
+1. `crashlytics/clusters` reads the project's GCP connection's BigQuery
+   table: fatal crashes of the last 7 days, ANRs excluded, with at least 10
+   distinct installations, every one of them, most users first. The query
+   reads only the issue id, the blamed frame's symbol, file, line, and
+   library, the display version, the installation id (counted only), and the
+   event time, filtered on the `event_timestamp` partition of the daily
+   table. It bills at most 10 GB. Every page of rows is read, and more than
+   20 pages fails the stage.
+2. On iOS, `appstore/clusters` reads the project's App Store Connect
+   connection. TestFlight crash submissions of the last 7 days are grouped by
+   exception type and first app-owned frame, and a group needs at least 1
+   submission. Hang and launch diagnostic signatures exist only on builds of
+   App Store versions, so the stage reads the builds of the app's 3 newest
+   App Store versions. A signature needs a weight of at least 5 percent, and
+   App Store Connect reports weight from 0 to 100. A build with no
+   diagnostics counts as having no signatures. The signature's ` + <offset>`
+   is dropped before hashing, so a label stays the same across builds. A
+   frame with no symbol is named by its library and offset into it, which no
+   launch's load address changes. A submission whose crash log names no
+   such frame is skipped. Every page of each
+   list is read, and a list with more pages than the stage reads fails it.
+   With no App Store Connect connection, the stage reads nothing and
+   Crashlytics still files.
+3. `crash_watch_collect` joins the sources. Each crash has one label per
+   source: `crashlytics-<issue id>`, `asc-crash-<hash>`, `asc-hang-<hash>`,
+   or `asc-launch-<hash>`. On iOS, both source stages fail as a value, so an
+   unverified connection, an HTTP error, or a timeout in one source still
+   lets the other file that night. The stage's `failed` list names each
+   failed source and the reason. A source with no connection doesn't count
+   as answering, so with no source answering, the run fails. On Android, a
+   failed Crashlytics read fails the run.
+4. `jira/search` finds every issue with those labels in the project's Jira
+   project, 50 labels a query and 20 issues a page. A search with more pages
+   than it reads, or a page over the 1 MB body cap, fails the stage rather
+   than answer in part. Two more searches count the issues with the
+   platform's marker label: whether any was created before today, and how
+   many were created today, in the Jira account's time zone.
+5. For each crash whose last issue was resolved Fixed, with no open issue,
+   `github/release-contains` asks GitHub's compare whether each crashing
+   version's release tag holds the fix's merge commit. The fix is the pull
+   request a `Merged <repo>#<n>` comment names, counted only when the Jira
+   connection's own account wrote it, as pr-merged does. Else it is the
+   merged one from `armature/<key>`.
+6. The `crash_watch_triage` tool, a pure function in
+   `armature/server/crash_triage.py`, decides. An open issue skips the
+   crash. A resolution other than Fixed, or no merged fix, ignores it. A tag
+   that holds the fix and crashed after the tag was made is a regression. A
+   fix whose release check failed is left unchecked, neither filed nor
+   ignored. A fix that shipped to no crashing version waits 21 days after
+   resolution,
+   then the crash is ignored. A crash with no issue is new. Crashes rank by
+   users, then by weight, then by id. Every new or regressed crash is filed,
+   except on a platform's first day: while no issue from an earlier day has
+   the marker label, only the top 10 are filed, less the ones a failed run
+   already filed that day. The `first_run_top` schedule input sets that
+   bound.
+7. One `jira/create` stage fans out over the crashes to file. A regression is
+   a new Defect with the same label, related to the old issue.
+8. The `crash_watch_check` stage fails the run, after everything that could
+   file did, when a source, a release check, or a create failed, and names
+   each reason. A create that refuses on purpose, for an open issue or a
+   label filed today, doesn't fail it.
+
+Each Defect's summary names the platform and the blamed frame, such as
+`Tree iOS crash in -[TreeView load]`. Its templated description gives the
+platform and repository, the source, the blamed frame with its file and
+line, the top frames for App Store Connect crashes, the exception type, the
+affected users, submissions, or weight, the versions, the first and last
+time seen, a link to the Crashlytics console or App Store Connect, and an
+expected-behavior line, such as `The app should not crash at ...`. No
+tester name, email, comment, device, or installation id goes in. Every Defect has the `crash-watch` label and the platform's marker
+label.
+
+The server keeps each crash to one issue. A `jira.create` with a crash label
+takes the project's lock, refuses a label already filed in the last 20
+hours, and records the call before it posts. An attempt that timed out or
+got a 5xx counts, since Jira may have created the issue. A 4xx doesn't,
+since Jira created nothing. The create's own label search reads only status
+and labels. It
+then searches the label again and files nothing if an open issue has it. The
+issue, its components, labels, description, and link go out in one POST.
+
+The import sets the project's `jira.components` setting to the platform's
+component. It applies only to a `jira.create` with a crash label, so another
+workflow that files issues in the project, such as slack-intake, files them
+as before. The import also adds an S23 `schedule` trigger at `30 6 * * *`
+America/Denver, created disabled. Its inputs hold `first_run_top` (10) and,
+on iOS, `asc_min_submissions` (1) and `asc_min_weight` (5, a percentage).
+
+Dry-run test: `tests/server/test_migrate_crash_watch.py`, with the decisions
+in `tests/server/test_crash_triage.py` and the tools and dedup in
+`tests/server/test_crash_tools.py`.
+
+- A later day with a regressed crash, two new ones, and an open one files
+  the regression and both new crashes.
+- A first run files only the top 10, and a rerun that day keeps that bound.
+- A failed source still lets the other file, then fails the run.
+- Android files from Crashlytics alone, against bare version tags.
+- With an App Store Connect connection, a TestFlight crash files beside the
+  Crashlytics one.
+- A quiet day files nothing.
+
+Steps:
+
+1. On the project, add a GCP connection with the `crash-watch` service
+   account's JSON key, project `api-8264880723452882397-765839`, dataset
+   `firebase_crashlytics`, and the platform's table. Verify it.
+2. On `familysearch/mobile-ios`, optionally add an App Store Connect
+   connection with key id `C8654TYFZ2`, issuer id
+   `69a6de75-fb4e-47e3-e053-5b8c7c11a4d1`, app id `885982973`, and that
+   key's `.p8` private key. The key should have the Developer role, the
+   least role that reads TestFlight feedback and diagnostics. Verify it.
+3. Check that the `jira.project` setting is `MEMTEMDIS` on the team or
+   project.
+4. Run the import.
+5. Dry-run the workflow from its page, and check the clusters and the issues
+   it would file.
+6. Enable the schedule.
+
 ## Groundwork for the remaining workflows
 
 The workflows below don't have bodies yet. Their bodies depend on S14b
