@@ -371,6 +371,42 @@ def label_findings_cmd(
                f"{totals.cost_usd:.4f} USD.")
 
 
+@server_app.command("sync-github")
+def sync_github_cmd(
+    team: str = typer.Option(..., "--team", help="The team, by slug or name"),
+    repo: str | None = typer.Option(None, "--repo", help="Only this tracked repository, as owner/name"),
+    kind: str | None = typer.Option(None, "--kind", help="Only this kind: backfill, poll, conflicts, or gap_fill"),
+    config: Path | None = ConfigOption,
+):
+    """Claim and run the team's due GitHub sync states once, as the sync service would."""
+    from sqlalchemy import or_, select
+
+    from armature.server.db import make_engine
+    from armature.server.db.schema import GH_SYNC_KINDS, teams
+    from armature.server.insights import sync
+
+    if kind is not None and kind not in GH_SYNC_KINDS:
+        _fail(f"--kind must be one of {', '.join(GH_SYNC_KINDS)}.")
+    cfg = _load(config)
+    keyring = _keyring(cfg)
+    engine = make_engine(cfg.database_url)
+    try:
+        with engine.connect() as conn:
+            found = conn.execute(select(teams.c.id).where(or_(teams.c.slug == team, teams.c.name == team))).all()
+        if not found:
+            _fail(f"No team has the slug or name {team}.")
+        if len(found) > 1:
+            _fail(f"{team} is the slug of one team and the name of another, so it could mean either. Rename one "
+                  f"of them first.")
+        results = sync.run_now(engine, keyring, found[0].id, repo=repo, kind=kind)
+    finally:
+        engine.dispose()
+    if not results:
+        _fail("No enabled tracked repository in that team matches.")
+    for name, done, status in results:
+        typer.echo(f"{name} {done}: {status}")
+
+
 @pack_app.command("install")
 def pack_install(
     source: str = typer.Argument(..., help="A pack directory, or <git-url-or-repo-path>@<40-character commit sha>"),

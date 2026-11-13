@@ -675,6 +675,7 @@ llm_calls = Table(
     Column("cached", Boolean, nullable=False, default=False, server_default=false()),
     _ts("created_at"),
     UniqueConstraint("run_id", "seq"),
+    Index(None, "team_id", "created_at"),
 )
 
 # Every finding a specialist raised, before the lead decides. Never read as a decision, so never in findings.
@@ -923,7 +924,8 @@ gh_review_comments = Table(
     _ts("created_at_gh"),
     _ts("updated_at_gh"),
     Column("deleted", Boolean, nullable=False, default=False, server_default=false()),
-    Column("body_length", Integer, nullable=False, default=0, server_default="0"),
+    # NULL when only the sync service has seen the comment, because it never reads the text.
+    Column("body_length", Integer, default=0, server_default="0"),
     Column("url", String(512)),
     Column("in_reply_to", BigInteger),
     _ts("created_at"),
@@ -1000,9 +1002,24 @@ gh_sync_state = Table(
     _ts("watermark", nullable=True),
     _ts("next_run_at", nullable=True),
     Column("last_error", Text),
+    Column("failures", Integer),
     _ts("updated_at"),
     UniqueConstraint("team_id", "repo_row_id", "kind"),
     CheckConstraint(_in("kind", GH_SYNC_KINDS), name="kind"),
+)
+
+# The files a merged pull request changed. A path can outgrow an index, so lookups go through its SHA-256.
+gh_pr_files = Table(
+    "gh_pr_files", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("repo_row_id", String(36), ForeignKey("gh_repos.id"), nullable=False),
+    Column("pr_row_id", String(36), ForeignKey("gh_pull_requests.id"), nullable=False),
+    Column("path", Text, nullable=False),
+    Column("path_key", String(64), nullable=False),
+    _ts("created_at"),
+    UniqueConstraint("pr_row_id", "path_key"),
+    Index(None, "team_id", "repo_row_id", "path_key"),
 )
 
 runner_keys = Table(

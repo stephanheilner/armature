@@ -1,0 +1,225 @@
+"""The daily labeling and weekly clustering of findings, run per team by a daemon like the trigger scheduler.
+
+Each team's next run of each job is a settings row. A server claims a due slot by moving its next run forward with a
+compare-and-set on updated_at, so two servers never run one team's job at once. Tests call tick() themselves.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+from collections import defaultdict
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from typing import Any
+
+from sqlalchemy import Connection, Engine, delete, insert, select, update
+from sqlalchemy.exc import IntegrityError
+
+from armature.server import broker, llm
+from armature.server.crypto import Keyring
+from armature.server.db import new_id, utcnow
+from armature.server.db.schema import (
+    cluster_members,
+    clusters,
+    finding_candidates,
+    labels,
+    settings,
+    teams,
+)
+from armature.server.insights import labeling, metrics, taxonomy
+
+log = logging.getLogger(__name__)
+
+TICK_S = 15 * 60
+STOP_TIMEOUT_S = 5.0
+# Internal state, never listed with the settings people edit.
+LABEL_SLOT = "_insights.jobs.label"
+CLUSTER_SLOT = "_insights.jobs.cluster"
+SLOTS = (LABEL_SLOT, CLUSTER_SLOT)
+CAP_SETTING = "insights.label_daily_cap"
+DAILY_CAP = 2000
+CLUSTER_SPAN = timedelta(days=28)
+CLUSTER_MIN = 3
+
+
+def next_day(now: datetime) -> datetime:
+    return now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+
+
+def next_monday(now: datetime) -> datetime:
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return midnight + timedelta(days=7 - midnight.weekday())
+
+
+def claim(engine: Engine, team_id: str, slot: str, now: datetime, until: datetime) -> bool:
+    """Whether this server took the team's due slot, moving its next run to ``until``."""
+    with engine.begin() as conn:
+        row = conn.execute(select(settings.c.value, settings.c.updated_at).where(
+            settings.c.scope == team_id, settings.c.key == slot)).first()
+        value = {"next_run_at": until.isoformat()}
+        if row is None:
+            try:
+                with conn.begin_nested():
+                    conn.execute(insert(settings).values(team_id=team_id, scope=team_id, key=slot, value=value,
+                                                         updated_at=now))
+                return True
+            except IntegrityError:
+                return False
+        due = (row.value or {}).get("next_run_at") if isinstance(row.value, dict) else None
+        if isinstance(due, str) and datetime.fromisoformat(due) > now:
+            return False
+        return take(conn, team_id, slot, row.updated_at, until, now)
+
+
+def take(conn: Connection, team_id: str, slot: str, seen: datetime | None, until: datetime, now: datetime) -> bool:
+    """Move the slot to ``until`` only if nobody moved it since this server read ``seen``."""
+    stamp = settings.c.updated_at.is_(None) if seen is None else settings.c.updated_at == seen
+    return conn.execute(update(settings).where(settings.c.scope == team_id, settings.c.key == slot, stamp)
+                        .values(value={"next_run_at": until.isoformat()}, updated_at=now)).rowcount == 1
+
+
+def daily_cap(engine: Engine, team_id: str) -> int:
+    with engine.connect() as conn:
+        value = broker.setting(conn, CAP_SETTING, team_id, None)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else DAILY_CAP
+
+
+def label_team(engine: Engine, keyring: Keyring, team_id: str, now: datetime) -> labeling.Totals | None:
+    """Label up to the daily cap of the team's unlabeled findings. None when there was nothing to label or no model.
+
+    labeling.label audits what it spent, as label-findings does.
+    """
+    cap = daily_cap(engine, team_id)
+    with engine.connect() as conn:
+        if not cap or not labeling._unlabeled(conn, team_id, 1):
+            return None
+        try:
+            alias, _ = labeling.default_alias(conn, team_id)
+        except llm.LLMError as exc:
+            log.warning("labeling findings for team %s skipped: %s", team_id, exc.message)
+            return None
+    try:
+        return labeling.label(engine, keyring, team_id, alias, limit=cap, now=now)
+    except llm.LLMError as exc:
+        log.warning("labeling findings for team %s stopped: %s", team_id, exc.message)
+        return None
+
+
+def _area(path: str | None) -> str | None:
+    """The top two directories of a path."""
+    if not path:
+        return None
+    folders = [part for part in path.split("/")[:-1] if part]
+    return "/".join(folders[:2]) or None
+
+
+def _summary(label: str, repo: str | None, area: str | None, size: int) -> str:
+    where = " ".join(part for part in (repo.rpartition("/")[2] if repo else None, area) if part)
+    name = label.replace("-", " ").capitalize()
+    return f"{name}{f' in {where}' if where else ''}, flagged {size} times in {CLUSTER_SPAN.days // 7} weeks"
+
+
+def cluster(engine: Engine, team_id: str, now: datetime) -> dict[str, int]:
+    """Group the last 28 days' labeled flags by category, repository, and area, and store each group of at least
+    CLUSTER_MIN as a cluster whose members are exactly that group. Returns how many clusters it stored."""
+    since = now - CLUSTER_SPAN
+    fc = finding_candidates.c
+    with engine.begin() as conn:
+        rows = conn.execute(select(fc.id, fc.run_id, fc.path, fc.created_at, labels.c.label)
+                            .join(labels, (labels.c.subject_id == fc.id) & (labels.c.team_id == fc.team_id))
+                            .where(fc.team_id == team_id, fc.created_at >= since, fc.created_at < now,
+                                   labels.c.subject_kind == "candidate",
+                                   labels.c.taxonomy_version == taxonomy.VERSION)).all()
+        targets = metrics.run_targets(conn, team_id, {r.run_id for r in rows}) if rows else {}
+        groups: dict[tuple[str, str | None, str | None], list[Any]] = defaultdict(list)
+        for r in rows:
+            repo = targets.get(r.run_id, "").rpartition("#")[0] or None
+            groups[(r.label, repo, _area(r.path))].append(r)
+        stored = conn.execute(select(clusters).where(clusters.c.team_id == team_id,
+                                                     clusters.c.taxonomy_version == taxonomy.VERSION)).all()
+        known = {(c.label, (c.scope or {}).get("repo"), (c.scope or {}).get("area")): c for c in stored}
+        kept = 0
+        # A stored cluster whose group shrank below the minimum, or went away, goes too.
+        gone = [c.id for key, c in known.items() if len(groups.get(key, ())) < CLUSTER_MIN]
+        if gone:
+            conn.execute(delete(cluster_members).where(cluster_members.c.team_id == team_id,
+                                                       cluster_members.c.cluster_id.in_(gone)))
+            conn.execute(delete(labels).where(labels.c.team_id == team_id, labels.c.subject_kind == "cluster",
+                                              labels.c.subject_id.in_(gone)))
+            conn.execute(delete(clusters).where(clusters.c.team_id == team_id, clusters.c.id.in_(gone)))
+        for key, members in groups.items():
+            if len(members) < CLUSTER_MIN:
+                continue
+            kept += 1
+            label, repo, area = key
+            first, last = min(m.created_at for m in members), max(m.created_at for m in members)
+            values = {"size": len(members), "last_seen": last, "summary": _summary(label, repo, area, len(members))}
+            found = known.get(key)
+            if found is None:
+                cluster_id = new_id()
+                conn.execute(insert(clusters).values(id=cluster_id, team_id=team_id,
+                                                     taxonomy_version=taxonomy.VERSION, label=label,
+                                                     scope={"repo": repo, "area": area}, first_seen=first,
+                                                     created_at=now, **values))
+            else:
+                cluster_id = found.id
+                earliest = min(first, found.first_seen) if found.first_seen else first
+                conn.execute(update(clusters).where(clusters.c.id == cluster_id).values(first_seen=earliest,
+                                                                                        **values))
+            ids = {m.id for m in members}
+            conn.execute(delete(cluster_members).where(cluster_members.c.cluster_id == cluster_id,
+                                                       cluster_members.c.subject_kind == "candidate",
+                                                       cluster_members.c.subject_id.not_in(ids)))
+            have = set(conn.execute(select(cluster_members.c.subject_id).where(
+                cluster_members.c.cluster_id == cluster_id, cluster_members.c.subject_kind == "candidate")).scalars())
+            new = [{"id": new_id(), "team_id": team_id, "cluster_id": cluster_id, "subject_kind": "candidate",
+                    "subject_id": i, "created_at": now} for i in sorted(ids - have)]
+            if new:
+                conn.execute(insert(cluster_members), new)
+    return {"clusters": kept, "removed": len(gone), "labeled": len(rows)}
+
+
+class Jobs:
+    """Every ``interval`` seconds, runs each team's due labeling and clustering slots in turn."""
+
+    def __init__(self, engine: Engine, keyring: Keyring, *, clock: Callable[[], datetime] = utcnow,
+                 interval: float = TICK_S):
+        self.engine = engine
+        self.keyring = keyring
+        self.interval = interval
+        self._clock = clock
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._loop, name="armature-insights-jobs", daemon=True)
+            self._thread.start()
+
+    def stop(self, timeout: float = STOP_TIMEOUT_S) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout)
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.tick()
+            except Exception:
+                log.exception("insights jobs tick failed")
+            self._stop.wait(self.interval)
+
+    def tick(self) -> None:
+        with self.engine.connect() as conn:
+            team_ids = list(conn.execute(select(teams.c.id).order_by(teams.c.id)).scalars())
+        for team_id in team_ids:
+            if self._stop.is_set():
+                return
+            now = self._clock()
+            try:
+                if claim(self.engine, team_id, LABEL_SLOT, now, next_day(now)):
+                    label_team(self.engine, self.keyring, team_id, now)
+                if claim(self.engine, team_id, CLUSTER_SLOT, now, next_monday(now)):
+                    cluster(self.engine, team_id, now)
+            except Exception as exc:
+                log.error("insights jobs for team %s failed: %s", team_id, type(exc).__name__)

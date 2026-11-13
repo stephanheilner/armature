@@ -176,7 +176,8 @@ def _pull_row(seen: _Seen, pr: Any) -> str | None:
 
 
 def _push_row(seen: _Seen, pr_row_id: str, number: int, before: Any, after: Any, *, user: Any,
-              at: datetime | None, base: str | None = None, forced: bool | None = None) -> None:
+              at: datetime | None, base: str | None = None, forced: bool | None = None,
+              source: str = "webhook") -> None:
     before, after = _text(before, 64), _text(after, 64)
     if before is None or after is None:
         return
@@ -186,12 +187,22 @@ def _push_row(seen: _Seen, pr_row_id: str, number: int, before: Any, after: Any,
                "pusher_login": _text(pusher.get("login"), 191),
                "pusher_person_id": attribution.armature_person(seen.conn, seen.team_id, seen.now) if ours
                else person, "actor_source": attribution.ARMATURE if ours else attribution.GITHUB,
-               "pushed_at": at or seen.now, "source": "webhook", "created_at": seen.now}
+               "pushed_at": at or seen.now, "source": source, "created_at": seen.now}
     key = {"pr_row_id": pr_row_id, "after_sha": after}
+    if source == "sync":
+        # A row already there wins. Sync only fills in what it lacks.
+        _upsert(seen.conn, gh_pushes, key, {"forced": forced}, created={**created, "base_sha": base},
+                guard=gh_pushes.c.forced.is_(None))
+        return
     if forced is None:
         _upsert(seen.conn, gh_pushes, key, {"base_sha": base}, created=created, guard=gh_pushes.c.base_sha.is_(None))
     else:
         _upsert(seen.conn, gh_pushes, key, {"forced": forced}, created={**created, "base_sha": base})
+    # A delivery knows who pushed and when, which a row the sync service derived could only guess.
+    seen.conn.execute(update(gh_pushes).where(gh_pushes.c.pr_row_id == pr_row_id, gh_pushes.c.after_sha == after,
+                                              gh_pushes.c.source == "sync")
+                      .values({k: created[k] for k in ("pusher_gh_id", "pusher_login", "pusher_person_id",
+                                                       "actor_source", "pushed_at", "source")}))
 
 
 def _link_revert(seen: _Seen, row_id: str, pr: dict[str, Any]) -> None:
@@ -283,14 +294,16 @@ def _review_comment(seen: _Seen, payload: dict[str, Any]) -> None:
     values = {"pr_row_id": pr_row_id, "gh_review_id": review_id, "author_person_id": seen.person(user),
               "author_gh_id": author, "author_login": login, "path": _text(comment.get("path"), 4096),
               "line": _int(comment.get("line")), "head_sha": _text(comment.get("commit_id"), 64),
-              "created_at_gh": created, "updated_at_gh": updated,
-              "body_length": len(body) if isinstance(body, str) else 0, "url": _text(comment.get("html_url"), 512),
+              "created_at_gh": created, "updated_at_gh": updated, "url": _text(comment.get("html_url"), 512),
               "in_reply_to": gh_id(comment.get("in_reply_to_id"))}
+    if isinstance(body, str):
+        # The sync service never fetches the text, so the length stays unknown (NULL) or as stored.
+        values["body_length"] = len(body)
     deleted = payload.get("action") == "deleted"
     if deleted:
         values["deleted"] = True
     _upsert(seen.conn, gh_review_comments, {"team_id": seen.team_id, "gh_comment_id": comment_id}, values,
-            created={"created_at": seen.now},
+            created={"created_at": seen.now, **({} if "body_length" in values else {"body_length": None})},
             guard=None if deleted else gh_review_comments.c.updated_at_gh <= updated)
 
 
@@ -311,8 +324,10 @@ def _check_run(seen: _Seen, payload: dict[str, Any]) -> None:
             gh_pull_requests.c.gh_pr_id.in_(pr_ids)).order_by(gh_pull_requests.c.gh_pr_id).limit(1)).scalar()
         if pr_row_id is not None:
             values["pr_row_id"] = pr_row_id
+    # A completed run never goes back to an earlier status, whichever answer arrives last.
     _upsert(seen.conn, gh_check_runs, {"team_id": seen.team_id, "gh_check_run_id": run_id}, values,
-            created={"created_at": seen.now})
+            created={"created_at": seen.now},
+            guard=None if status == "completed" else gh_check_runs.c.status != "completed")
 
 
 def _push(seen: _Seen, payload: dict[str, Any]) -> None:

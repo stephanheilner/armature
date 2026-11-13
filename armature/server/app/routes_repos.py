@@ -7,6 +7,7 @@ from typing import Any
 
 from fastapi import APIRouter, Body, Depends, Request
 
+from armature.server import rbac
 from armature.server.app.deps import Granted, by_team, require, server
 from armature.server.app.http import ApiError, client_ip
 from armature.server.insights import repos
@@ -37,7 +38,8 @@ def track_repo(request: Request, payload: dict[str, Any] = Body(...),
     team_id = granted.target.team_id
     with _refusals():
         repo_id = repos.track(srv.engine, srv.keyring, team_id=team_id, body=payload, actor_id=granted.user_id,
-                              now=srv.now(), ip=client_ip(request), transport=request.app.state.vendor_transport)
+                              now=srv.now(), ip=client_ip(request), transport=request.app.state.vendor_transport,
+                              admin=rbac.at_least(granted.role, "admin"))
         with srv.engine.connect() as conn:
             return {"repo": repos.public(conn, repos.get(conn, team_id, repo_id))}
 
@@ -48,7 +50,8 @@ def update_repo(repo_id: str, request: Request, payload: dict[str, Any] = Body(.
     srv = server(request)
     with _refusals(), srv.engine.begin() as conn:
         row = repos.update_repo(conn, repos.get(conn, granted.target.team_id, repo_id), body=payload,
-                                actor_id=granted.user_id, now=srv.now(), ip=client_ip(request))
+                                actor_id=granted.user_id, now=srv.now(), ip=client_ip(request),
+                                admin=rbac.at_least(granted.role, "admin"))
         return {"repo": repos.public(conn, row)}
 
 

@@ -343,6 +343,51 @@ def test_label_findings_names_the_alias_it_chose_and_what_it_spent(tmp_path, mon
     assert (row.label, row.labeler) == ("lifecycle-memory", "quick:anthropic/claude-haiku-5-5")
 
 
+def test_sync_github_claims_and_runs_each_matching_state(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    from sqlalchemy import insert
+
+    from armature.server.db import new_id, utcnow
+    from armature.server.db.schema import gh_repos, gh_sync_state, teams
+    from armature.server.insights import sync
+    config, result = _init(tmp_path, monkeypatch)
+    assert result.exit_code == 0, result.output
+    engine = make_engine(load_config(config).database_url)
+    team, repo = new_id(), new_id()
+    with engine.begin() as conn:
+        conn.execute(insert(teams).values(id=team, name="Mobile", slug="mobile", created_at=utcnow()))
+        conn.execute(insert(gh_repos).values(id=repo, team_id=team, gh_repo_id=4242, full_name="acme/app",
+                                             enabled=True, created_at=utcnow(), updated_at=utcnow()))
+        conn.execute(insert(gh_sync_state), [
+            {"id": new_id(), "team_id": team, "repo_row_id": repo, "kind": kind, "updated_at": utcnow(),
+             "next_run_at": None if kind == "backfill" else utcnow() - timedelta(minutes=1)} for kind in sync.KINDS])
+    engine.dispose()
+    ran = []
+    monkeypatch.setattr(sync, "run", lambda engine, keyring, state_id, lease, **kw: ran.append(state_id) or "ok")
+    wrong = CliRunner().invoke(app, ["server", "sync-github", "--team", "mobile", "--kind", "nightly",
+                                     "--config", str(config)])
+    assert wrong.exit_code == 1 and "--kind must be one of" in wrong.output
+    none = CliRunner().invoke(app, ["server", "sync-github", "--team", "mobile", "--repo", "acme/lib",
+                                    "--config", str(config)])
+    assert none.exit_code == 1 and "No enabled tracked repository" in none.output
+    poll = CliRunner().invoke(app, ["server", "sync-github", "--team", "mobile", "--kind", "poll",
+                                    "--config", str(config)])
+    assert (poll.exit_code, poll.output.splitlines(), len(ran)) == (0, ["acme/app poll: ok"], 1), poll.output
+    engine = make_engine(load_config(config).database_url)
+    with engine.begin() as conn:
+        conn.execute(gh_sync_state.update().values(next_run_at=utcnow() - timedelta(minutes=1))
+                     .where(gh_sync_state.c.kind != "backfill"))
+    engine.dispose()
+    ran.clear()
+    done = CliRunner().invoke(app, ["server", "sync-github", "--team", "Mobile", "--repo", "Acme/App",
+                                    "--config", str(config)])
+    assert done.exit_code == 0, done.output
+    assert done.output.splitlines() == ["acme/app backfill: done", "acme/app conflicts: ok", "acme/app gap_fill: ok",
+                                        "acme/app poll: ok"]
+    assert len(ran) == 3
+
+
 def test_runs_delete_needs_an_admin_and_can_dry_run(tmp_path, monkeypatch):
     from sqlalchemy import func, insert
 

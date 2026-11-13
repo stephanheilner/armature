@@ -47,6 +47,7 @@ def upgrade() -> None:
     sa.PrimaryKeyConstraint('id', name=op.f('pk_llm_calls')),
     sa.UniqueConstraint('run_id', 'seq', name=op.f('uq_llm_calls_run_id_seq'))
     )
+    op.create_index(op.f('ix_llm_calls_team_id_created_at'), 'llm_calls', ['team_id', 'created_at'], unique=False)
 
 
 def downgrade() -> None:

@@ -14,6 +14,7 @@ from armature.server.db.schema import (
     gh_check_runs,
     gh_conflict_samples,
     gh_pr_commits,
+    gh_pr_files,
     gh_pr_links,
     gh_pull_requests,
     gh_pushes,
@@ -159,10 +160,40 @@ def test_a_repository_github_cant_resolve_is_refused(sqlite_engine, lead, world,
 
 
 @pytest.mark.usefixtures("gh_cli")
-def test_a_gh_cli_connection_resolves_a_repository(sqlite_engine, lead, world):
-    response = _track(lead, world, full_name="Acme/Lib")
+def test_a_personal_token_beyond_the_teams_projects_needs_an_admin_who_pins_it(
+        sqlite_engine, keyring, clock, vendor, lead, world):
+    refused = _track(lead, world, full_name="Acme/Lib")
+    assert refused.status_code == 403 and "needs an admin" in refused.json()["error"]
+    assert _rows(sqlite_engine, gh_repos) == [] and vendor.requests == []
+    admin = _signed_in(sqlite_engine, keyring, clock, vendor, add_user(sqlite_engine, keyring, clock, "root",
+                                                                       is_admin=True)[0])
+    response = _track(admin, world, full_name="Acme/Lib")
     assert response.status_code == 200, response.text
-    assert (response.json()["repo"]["gh_repo_id"], response.json()["repo"]["project_id"]) == (4343, None)
+    repo = response.json()["repo"]
+    assert (repo["gh_repo_id"], repo["project_id"], repo["connection_id"]) == (4343, None, world.github)
+    reached = _track(lead, world)
+    assert reached.status_code == 200 and reached.json()["repo"]["connection_id"] is None
+    path = f"/api/teams/{world.team}/repos/{reached.json()['repo']['id']}"
+    assert lead.client.post(path, json={"connection_id": world.github}, headers=lead.headers).status_code == 200
+    pinned = f"/api/teams/{world.team}/repos/{repo['id']}"
+    assert lead.client.post(pinned, json={"connection_id": None}, headers=lead.headers).status_code == 200
+    again = lead.client.post(pinned, json={"connection_id": world.github}, headers=lead.headers)
+    assert again.status_code == 403 and "needs an admin" in again.json()["error"]
+    assert admin.client.post(pinned, json={"connection_id": world.github}, headers=admin.headers).status_code == 200
+
+
+def test_changing_backfill_since_reopens_a_finished_backfill_where_it_stopped(sqlite_engine, lead, world, clock):
+    repo_id = _track(lead, world).json()["repo"]["id"]
+    with sqlite_engine.begin() as conn:
+        conn.execute(update(gh_sync_state).where(gh_sync_state.c.kind == "backfill")
+                     .values(next_run_at=None, cursor='{"after": "75"}'))
+    path = f"/api/teams/{world.team}/repos/{repo_id}"
+    assert lead.client.post(path, json={"enabled": False}, headers=lead.headers).status_code == 200
+    assert _rows(sqlite_engine, gh_sync_state, kind="backfill")[0].next_run_at is None
+    clock.advance(minutes=5)
+    assert lead.client.post(path, json={"backfill_since": "2024-01-01"}, headers=lead.headers).status_code == 200
+    [state] = _rows(sqlite_engine, gh_sync_state, kind="backfill")
+    assert (state.next_run_at, state.cursor) == (clock(), '{"after": "75"}')
 
 
 def test_a_lead_updates_a_tracked_repository(sqlite_engine, lead, world):
@@ -208,6 +239,8 @@ def _history(engine, team, repo_row_id, clock, number, person_id):
                                                   commit_sha=f"c{number}", pr_row_id=pr, created_at=now))
         conn.execute(insert(gh_conflict_samples).values(id=new_id(), team_id=team, pr_row_id=pr, sampled_at=now,
                                                         mergeable="conflicting"))
+        conn.execute(insert(gh_pr_files).values(id=new_id(), team_id=team, repo_row_id=repo_row_id, pr_row_id=pr,
+                                                path="src/a.py", path_key="k", created_at=now))
     return pr
 
 
@@ -234,7 +267,8 @@ def test_removing_a_repository_deletes_its_history(sqlite_engine, keyring, clock
     assert unstepped_delete.json()["error"] == "step_up_required"
     assert lead.client.post(f"{path}/delete", json={}, headers=lead.headers).json() == {"ok": True}
     assert [r.gh_check_run_id for r in _rows(sqlite_engine, gh_check_runs)] == [2]
-    for table in (gh_pushes, gh_reviews, gh_review_comments, gh_check_runs, gh_pr_commits, gh_conflict_samples):
+    for table in (gh_pushes, gh_reviews, gh_review_comments, gh_check_runs, gh_pr_commits, gh_conflict_samples,
+                  gh_pr_files):
         assert [r.pr_row_id for r in _rows(sqlite_engine, table)] == [kept], table.name
     assert [r.id for r in _rows(sqlite_engine, gh_pull_requests)] == [kept]
     assert _rows(sqlite_engine, gh_pr_links) == []

@@ -985,3 +985,30 @@ def test_0031_adds_github_history_and_people_and_downgrade_drops_them(db_url):
         assert "finding_candidates" in inspect(engine).get_table_names()
     finally:
         engine.dispose()
+
+
+def test_0032_adds_pull_request_files_and_sync_failures_and_downgrade_drops_them(db_url):
+    from alembic import command
+
+    from armature.server.db import alembic_config
+    migrate(db_url)
+    engine = make_engine(db_url)
+    try:
+        insp = inspect(engine)
+        columns = {c["name"]: c for c in insp.get_columns("gh_pr_files")}
+        assert not columns["team_id"]["nullable"] and not columns["path_key"]["nullable"]
+        assert {tuple(u["column_names"]) for u in insp.get_unique_constraints("gh_pr_files")} == {
+            ("pr_row_id", "path_key")}
+        assert [i["column_names"] for i in insp.get_indexes("gh_pr_files")] == [["team_id", "repo_row_id", "path_key"]]
+        assert {c["name"]: c for c in insp.get_columns("gh_sync_state")}["failures"]["nullable"]
+    finally:
+        engine.dispose()
+    command.downgrade(alembic_config(db_url), "0031")
+    engine = make_engine(db_url)
+    try:
+        insp = inspect(engine)
+        assert "gh_pr_files" not in insp.get_table_names()
+        assert "failures" not in {c["name"] for c in insp.get_columns("gh_sync_state")}
+        assert "gh_sync_state" in insp.get_table_names()
+    finally:
+        engine.dispose()
