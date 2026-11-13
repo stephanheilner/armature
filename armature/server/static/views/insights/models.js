@@ -104,7 +104,7 @@ export function shiftWords(shift) {
     .filter(([size]) => !/^\$?0(\.0+)?( points)?$/.test(size))
     .map(([size, way, what]) => `${size} ${way} in ${what}`);
   return parts.length ? `Running later, as a comparison, changed results by ${parts.join(' and ')} on its own. Both sides ran under those conditions, so it doesn’t affect the result.`
-    : 'Running later, as a comparison, changed nothing on its own.';
+    : 'Running later as a comparison didn’t change the results.';
 }
 
 // The drawer: what each side found and spent under the same conditions, the environment shift, and each pull
@@ -115,7 +115,8 @@ export function comparisonDetail(row, detail) {
   const sides = detail.sides || {};
   const lines = [
     ['Found by both', fixed(detail.found?.both), fixed(detail.found?.both)],
-    ['Found only by this side', fixed(detail.found?.only_current), fixed(detail.found?.only_variant)],
+    ['Raised only by this side', fixed(detail.found?.only_current), fixed(detail.found?.only_variant)],
+    ['Real issues found only by this side', fixed(detail.valid?.only_current), fixed(detail.valid?.only_variant)],
     ['Judged real', fixed(sides.current?.valid), fixed(sides.variant?.valid)],
     ['Cost per review', usd(sides.current?.cost_usd), usd(sides.variant?.cost_usd)],
     ['Time per review', minutes(sides.current?.latency_s), minutes(sides.variant?.latency_s)],

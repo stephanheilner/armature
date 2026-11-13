@@ -543,6 +543,7 @@ test('comparisons and recommendations read as settings, not ids', async () => {
   const row = { ...effort, min_prs: 30 };
   const detail = {
     prs: 12, result: { kind: 'early', words: 'Too early to tell' }, found: { both: 9, only_current: 2, only_variant: 1 },
+    valid: { both: 8, only_current: 1, only_variant: 0 },
     sides: { current: { valid: 10, cost_usd: 1.2, latency_s: 300 }, variant: { valid: 9, cost_usd: 0.7, latency_s: 240 } },
     environment_shift: { recall: { mean: -0.05 }, cost_usd: { mean: 0.1 } }, arms: { skipped: 2 }, points: [],
   };
@@ -550,12 +551,15 @@ test('comparisons and recommendations read as settings, not ids', async () => {
   assert.equal(filled.why, 'Too early to tell. 12 pull requests compared of the 30 a result needs. 2 comparison runs skipped, for a budget, a cap, or a missing runner.');
   const shown = filled.evidence.flatMap(texts).join('|');
   assert.ok(shown.includes('Now: xhigh effort|Tried: high effort'));
-  assert.ok(shown.includes('Found only by this side|2|1') && shown.includes('Cost per review|$1.20|$0.70'));
+  assert.ok(shown.includes('Raised only by this side|2|1') && shown.includes('Cost per review|$1.20|$0.70'));
+  assert.ok(shown.includes('Real issues found only by this side|1|0'));
   assert.ok(shown.includes('more than twice its standard error'));
   assert.ok(shown.includes('changed results by 5 points less in real issues found and $0.10 more in cost per review on its own'));
   const { shiftWords } = await import(new URL('views/insights/models.js', STATIC));
-  assert.equal(shiftWords({ recall: { mean: 0 }, cost_usd: { mean: 0 } }), 'Running later, as a comparison, changed nothing on its own.');
-  assert.ok(!shiftWords({ recall: { mean: -0.13 }, cost_usd: { mean: 0.001 } }).includes('$0.00'));
+  assert.equal(shiftWords({ recall: { mean: 0 }, cost_usd: { mean: 0 } }), 'Running later as a comparison didn’t change the results.');
+  assert.equal(shiftWords({ recall: { mean: 0.0004 }, cost_usd: { mean: 0.001 } }), 'Running later as a comparison didn’t change the results.');
+  const partial = shiftWords({ recall: { mean: -0.13 }, cost_usd: { mean: 0.001 } });
+  assert.ok(partial.includes('13 points less in real issues found') && !partial.includes('$0.00') && !partial.includes(' and '));
 });
 
 test('a count axis keeps whole-number ticks for small counts', () => {
