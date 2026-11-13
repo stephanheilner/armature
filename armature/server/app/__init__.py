@@ -49,6 +49,7 @@ from armature.server.crypto import Keyring
 from armature.server.db import utcnow
 from armature.server.export import ExportHook
 from armature.server.ingest import LiveHub, RateLimit
+from armature.server.insights import experiments as insights_arms
 from armature.server.insights import jobs as insights_jobs
 from armature.server.insights import sync as github_sync
 from armature.server.oidc import Provider
@@ -73,6 +74,7 @@ def create_app(cfg: ServerConfig, engine: Engine, keyring: Keyring, *, clock: Ca
     scheduler = pollers.Scheduler(engine, keyring, clock=clock, transport=lambda: app.state.vendor_transport)
     syncer = github_sync.SyncService(engine, keyring, clock=clock, transport=lambda: app.state.vendor_transport)
     insights = insights_jobs.Jobs(engine, keyring, clock=clock, transport=lambda: app.state.vendor_transport)
+    comparisons = insights_arms.Arms(engine, keyring, clock=clock)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -83,6 +85,7 @@ def create_app(cfg: ServerConfig, engine: Engine, keyring: Keyring, *, clock: Ca
             scheduler.start()
             syncer.start()
             insights.start()
+            comparisons.start()
         if export is not None:
             export.schedule()
         if cfg.actions:
@@ -97,6 +100,7 @@ def create_app(cfg: ServerConfig, engine: Engine, keyring: Keyring, *, clock: Ca
             await asyncio.to_thread(scheduler.stop)
             await asyncio.to_thread(syncer.stop)
             await asyncio.to_thread(insights.stop)
+            await asyncio.to_thread(comparisons.stop)
             await hub.stop()
             if export is not None:
                 await asyncio.to_thread(export.stop)

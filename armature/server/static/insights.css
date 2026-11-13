@@ -515,6 +515,19 @@
 .insights .in-manage-block { padding-top: var(--in-space-5); border-top: 1px solid var(--in-rule); }
 .insights .in-manage + .in-admin { margin-top: var(--in-space-4); }
 
+/* Models: comparisons and recommendations */
+.insights .in-add { margin-top: var(--in-space-6); }
+.insights .in-sides { margin-top: var(--in-space-4); }
+.insights .in-sides th[scope="row"] { font-weight: var(--in-weight-medium); color: var(--in-ink-2); text-align: left; }
+.insights .in-plot .dot { stroke: var(--in-canvas); stroke-width: 1.5; fill-opacity: 0.85; }
+.insights .in-recs { margin: var(--in-space-2) 0 0; padding: 0; list-style: none; max-width: var(--in-measure); }
+.insights .in-rec { padding: var(--in-space-5) 0; border-top: 1px solid var(--in-rule); }
+.insights .in-rec:first-child { padding-top: 0; border-top: 0; }
+.insights .in-rec-sentence { margin: 0; font-size: var(--in-text-base); color: var(--in-ink); text-wrap: pretty; }
+.insights .in-rec-change { margin: var(--in-space-2) 0 0; font-size: var(--in-text-md); color: var(--in-muted); }
+.insights .in-rec-done { margin: var(--in-space-3) 0 0; font-size: var(--in-text-sm); color: var(--in-ink-2); }
+.insights .in-rec-done:empty { display: none; }
+
 /* Responsive */
 @media (max-width: 1080px) {
   .insights .in-tiles, .insights .in-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--in-space-2) var(--in-space-5); }

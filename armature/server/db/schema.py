@@ -81,6 +81,13 @@ GH_ACTOR_SOURCES = ("github", "armature")
 GH_LINK_KINDS = ("revert", "fix")
 GH_MERGEABLE = ("mergeable", "conflicting", "unknown")
 GH_SYNC_KINDS = ("backfill", "poll", "conflicts", "gap_fill")
+EVAL_VARIABLES = ("model", "effort")
+EVAL_EXPERIMENT_STATUSES = ("running", "paused", "finished")
+EVAL_ARM_LABELS = ("variant", "control")
+EVAL_ARM_STATUSES = ("queued", "running", "done", "failed", "skipped")
+EVAL_MATCH_METHODS = ("key", "heuristic", "none")
+EVAL_SCORE_LABELS = ("primary", *EVAL_ARM_LABELS)
+EVAL_RECOMMENDATION_STATES = ("waiting", "approved", "dismissed", "applied")
 
 INSTANCE_SCOPE = "*"
 
@@ -518,6 +525,8 @@ jobs = Table(
     Column("requested_by", String(36)),
     # No foreign key, as with delivery_id: the resident that queued this turn, pruned residents keep their jobs.
     Column("resident_id", String(36), index=True),
+    # No foreign key, as with resident_id: the comparison run this job is, which runs in arm mode.
+    Column("arm_id", String(36), index=True),
     Index(None, "status", "created_at"),
     # The backfill and a run's page find a run's jobs by run.
     Index(None, "run_id"),
@@ -1022,6 +1031,123 @@ gh_pr_files = Table(
     Index(None, "team_id", "repo_row_id", "path_key"),
 )
 
+# One specialist setting compared against what the primary review runs, on a sampled share of reviews.
+eval_experiments = Table(
+    "eval_experiments", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("project_id", String(36), ForeignKey("projects.id")),
+    Column("specialist", String(64), nullable=False),
+    Column("variable", String(16), nullable=False),
+    Column("baseline", JSON, nullable=False),
+    Column("variant", JSON, nullable=False),
+    Column("sample_rate", Float, nullable=False, default=0.2),
+    Column("daily_budget_usd", Numeric(10, 2), nullable=False, default=25),
+    Column("max_concurrent_arms", Integer, nullable=False, default=2),
+    Column("status", String(16), nullable=False, default="running"),
+    Column("min_prs", Integer, nullable=False, default=30),
+    _ts("created_at"),
+    Column("created_by", String(36)),
+    Index(None, "team_id", "status"),
+    CheckConstraint(_in("variable", EVAL_VARIABLES), name="variable"),
+    CheckConstraint(_in("status", EVAL_EXPERIMENT_STATUSES), name="status"),
+)
+
+# One comparison run of a primary review: the variant, or the control that repeats the primary's settings.
+eval_arms = Table(
+    "eval_arms", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("experiment_id", String(36), ForeignKey("eval_experiments.id"), nullable=False),
+    Column("primary_run_id", String(36), ForeignKey("runs.id"), nullable=False),
+    Column("arm_run_id", String(36), ForeignKey("runs.id")),
+    Column("head_sha", String(40), nullable=False),
+    Column("label", String(16), nullable=False),
+    Column("overrides", JSON),
+    Column("status", String(16), nullable=False),
+    # Why the arm was skipped or failed.
+    Column("reason", Text),
+    Column("cost_usd", Numeric(14, 6)),
+    Column("latency_s", Float),
+    _ts("created_at"),
+    UniqueConstraint("experiment_id", "primary_run_id", "label"),
+    Index(None, "arm_run_id"),
+    CheckConstraint(_in("label", EVAL_ARM_LABELS), name="label"),
+    CheckConstraint(_in("status", EVAL_ARM_STATUSES), name="status"),
+)
+
+# Which primary finding each comparison run's finding repeats, if any, by matcher version.
+eval_matches = Table(
+    "eval_matches", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("experiment_id", String(36), ForeignKey("eval_experiments.id"), nullable=False),
+    Column("primary_run_id", String(36), ForeignKey("runs.id"), nullable=False),
+    Column("left_candidate_id", String(36), ForeignKey("finding_candidates.id"), nullable=False),
+    Column("right_candidate_id", String(36), ForeignKey("finding_candidates.id")),
+    Column("method", String(16), nullable=False),
+    Column("score", Float),
+    Column("matcher_version", String(64), nullable=False),
+    UniqueConstraint("experiment_id", "left_candidate_id", "matcher_version"),
+    Index(None, "experiment_id", "primary_run_id"),
+    CheckConstraint(_in("method", EVAL_MATCH_METHODS), name="method"),
+)
+
+# Whether a finding was real, from the blinded judge or from later evidence, which wins.
+eval_judgments = Table(
+    "eval_judgments", metadata,
+    _id(),
+    Column("candidate_id", String(36), ForeignKey("finding_candidates.id"), nullable=False),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("experiment_id", String(36), ForeignKey("eval_experiments.id"), nullable=False),
+    Column("valid", Boolean, nullable=False),
+    Column("confidence", Float),
+    Column("judge", String(191), nullable=False),
+    Column("cost_usd", Numeric(14, 6)),
+    _ts("created_at"),
+    UniqueConstraint("experiment_id", "candidate_id"),
+    Index(None, "experiment_id", "created_at"),
+)
+
+eval_scores = Table(
+    "eval_scores", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("experiment_id", String(36), ForeignKey("eval_experiments.id"), nullable=False),
+    Column("arm_label", String(16), nullable=False),
+    Column("scorer_version", String(64), nullable=False),
+    Column("prs", Integer, nullable=False),
+    Column("recall", Float),
+    Column("precision", Float),
+    Column("unique_valid", Integer, nullable=False),
+    Column("cost_usd", Numeric(14, 6)),
+    Column("latency_s", Float),
+    Column("noise_floor", JSON),
+    _ts("computed_at"),
+    UniqueConstraint("experiment_id", "arm_label", "scorer_version"),
+    CheckConstraint(_in("arm_label", EVAL_SCORE_LABELS), name="arm_label"),
+)
+
+# A setting change an experiment's evidence supports, waiting for a team lead. Approving applies it.
+eval_recommendations = Table(
+    "eval_recommendations", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("experiment_id", String(36), ForeignKey("eval_experiments.id"), nullable=False),
+    Column("specialist", String(64), nullable=False),
+    Column("change", JSON, nullable=False),
+    Column("sentence", Text, nullable=False),
+    Column("evidence", JSON),
+    Column("state", String(16), nullable=False, default="waiting"),
+    Column("decided_by", String(36)),
+    _ts("decided_at", nullable=True),
+    # Each workflow the approval saved, with the version it saved.
+    Column("applied_version", JSON),
+    _ts("created_at"),
+    Index(None, "team_id", "state"),
+    CheckConstraint(_in("state", EVAL_RECOMMENDATION_STATES), name="state"),
+)
+
 runner_keys = Table(
     "runner_keys", metadata,
     _id(),
@@ -1249,7 +1375,7 @@ github_installations = Table(
     UniqueConstraint("connection_id", "owner"),
 )
 
-TOOL_CALL_MODES = ("live", "dry")
+TOOL_CALL_MODES = ("live", "dry", "arm")
 TOOL_CALL_OUTCOMES = ("ok", "approved", "refused", "failed")
 
 # One row per broker call a run's step made. Params are kept only for a dry call, redacted.

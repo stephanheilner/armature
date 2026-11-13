@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 // Just enough DOM for the Insights builders to run under node.
@@ -55,7 +56,7 @@ const STATIC = new URL('../../../armature/server/static/', import.meta.url);
 const format = await import(new URL('views/insights/format.js', STATIC));
 const words = await import(new URL('views/insights/words.js', STATIC));
 const { daysFrom, findRepo, linker, mergeQuery, repoSlots, repoToken } = await import(new URL('views/insights/index.js', STATIC));
-const { yAxis } = await import(new URL('views/insights/chart.js', STATIC));
+const { countAxis, yAxis } = await import(new URL('views/insights/chart.js', STATIC));
 const { breakablePath, rankFiles } = await import(new URL('views/insights/repo.js', STATIC));
 const { stageBlocks } = words;
 const { COLUMNS, VIEWS, mixBar, standing } = await import(new URL('views/insights/people.js', STATIC));
@@ -404,13 +405,11 @@ test('format handles missing values, rounding to nothing, and invalid dates', ()
   assert.equal(format.figureText(null, 'hours', 0), '—');
 });
 
-test('model ids read as product names', () => {
-  assert.equal(format.modelName('claude-opus-4-6'), 'Claude Opus 4.6');
-  assert.equal(format.modelName('claude-sonnet-4-6-20251001'), 'Claude Sonnet 4.6');
-  assert.equal(format.modelName('gemini-2.5-pro'), 'Gemini 2.5 Pro');
-  assert.equal(format.modelName('gpt-4o'), 'GPT 4o');
-  assert.equal(format.modelName('house_model'), 'House Model');
-  assert.equal(format.modelName(''), 'Unknown model');
+test('model ids read as product names, the same cases the server tests', () => {
+  // tests/server/model_names.json is shared with the server's model_name test, so both sides write one name.
+  const cases = JSON.parse(readFileSync(new URL('../model_names.json', import.meta.url), 'utf8'));
+  assert.ok(cases.length >= 6);
+  for (const [id, name] of cases) assert.equal(format.modelName(id), name, id);
 });
 
 test('the y axis is round and its labels read cleanly', () => {
@@ -523,4 +522,44 @@ test('the pull request list names its filter in the answer line', async () => {
   assert.equal(stageLabel('blocked'), 'Blocked by conflicts');
   assert.equal(stageLabel('waiting_on_ci'), 'Waiting on CI');
   assert.equal(hrefs.prs({ repo: 'r1', stage: 'in_review', days: 30 }), '#/insights/prs?repo=android-tree&stage=in_review&days=30');
+});
+
+test('comparisons and recommendations read as settings, not ids', async () => {
+  const effort = { specialist: 'concurrency', variable: 'effort', baseline: { effort: 'xhigh' }, variant: { effort: 'high' } };
+  assert.equal(words.comparisonQuestion(effort), 'Concurrency at high effort instead of xhigh effort');
+  assert.equal(words.comparisonQuestion({ ...effort, specialist: 'test_adequacy', baseline: { effort: null } }), 'Test adequacy at high effort instead of the default effort');
+  const model = { specialist: 'ui', variable: 'model', baseline: { model: 'claude-opus-4-6' }, variant: { model: 'claude-sonnet-4-6' } };
+  assert.equal(words.comparisonQuestion(model), 'UI on Claude Sonnet 4.6 instead of Claude Opus 4.6');
+  assert.equal(words.changeWords({ specialist: 'concurrency', effort: 'high' }, { effort: 'xhigh' }), 'Concurrency: effort from xhigh to high');
+  assert.equal(words.changeWords({ specialist: 'concurrency', effort: 'high' }), 'Concurrency: effort from the default to high');
+  assert.equal(words.changeWords({ specialist: 'simplicity', model: 'claude-sonnet-4-6' }, { model: 'claude-opus-4-6' }), 'Simplicity: model from Claude Opus 4.6 to Claude Sonnet 4.6');
+  const sentence = 'Over 40 pull requests, concurrency at high effort found everything xhigh found at 60% of the cost.';
+  const base = { scope, spend_usd: { value: 50, previous: 50 }, comparisons: [{}] };
+  assert.equal(words.modelsAnswer({ ...base, recommendations: [{ sentence }] }), `Reviews cost $50.00. ${sentence.replace(/^o/, 'O')}`);
+  assert.equal(words.modelsAnswer({ ...base, recommendations: [{ sentence }, { sentence }] }), `Reviews cost $50.00. ${sentence} 1 more recommendation waits for approval.`);
+  assert.equal(words.modelsAnswer({ ...base, recommendations: [{ sentence }, { sentence }, { sentence }] }), `Reviews cost $50.00. ${sentence} 2 more recommendations wait for approval.`);
+
+  const { comparisonDetail } = await import(new URL('views/insights/models.js', STATIC));
+  const row = { ...effort, min_prs: 30 };
+  const detail = {
+    prs: 12, result: { kind: 'early', words: 'Too early to tell' }, found: { both: 9, only_current: 2, only_variant: 1 },
+    sides: { current: { valid: 10, cost_usd: 1.2, latency_s: 300 }, variant: { valid: 9, cost_usd: 0.7, latency_s: 240 } },
+    environment_shift: { recall: { mean: -0.05 }, cost_usd: { mean: 0.1 } }, arms: { skipped: 2 }, points: [],
+  };
+  const filled = comparisonDetail(row, detail);
+  assert.equal(filled.why, 'Too early to tell. 12 pull requests compared of the 30 a result needs. 2 comparison runs skipped, for a budget, a cap, or a missing runner.');
+  const shown = filled.evidence.flatMap(texts).join('|');
+  assert.ok(shown.includes('Now: xhigh effort|Tried: high effort'));
+  assert.ok(shown.includes('Found only by this side|2|1') && shown.includes('Cost per review|$1.20|$0.70'));
+  assert.ok(shown.includes('more than twice its standard error'));
+  assert.ok(shown.includes('changed results by 5 points less in real issues found and $0.10 more in cost per review on its own'));
+  const { shiftWords } = await import(new URL('views/insights/models.js', STATIC));
+  assert.equal(shiftWords({ recall: { mean: 0 }, cost_usd: { mean: 0 } }), 'Running later, as a comparison, changed nothing on its own.');
+  assert.ok(!shiftWords({ recall: { mean: -0.13 }, cost_usd: { mean: 0.001 } }).includes('$0.00'));
+});
+
+test('a count axis keeps whole-number ticks for small counts', () => {
+  assert.deepEqual(countAxis(2).labels, ['0', '1', '2']);
+  assert.deepEqual(countAxis(0).labels, ['0', '1']);
+  assert.deepEqual(countAxis(40).labels, yAxis(40).labels);
 });

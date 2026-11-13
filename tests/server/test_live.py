@@ -622,7 +622,7 @@ def test_step_end_outputs_are_stored_with_fan_out_branches_as_a_list(live, world
 def test_registration_stores_subject_and_trigger_ref(live, world):
     http = live.client()
     ref = {"repo": "fs-eng/android-tree", "number": 123, "draft": False, "job": {"mode": "fix"}, "dry_run": True,
-           "source": "spoofed"}
+           "source": "spoofed", "arm_id": "an-arm-the-runner-made-up"}
     run = register(http, world["key"], subject="fs-eng/android-tree#123", trigger_ref=ref)
     with live.engine.connect() as conn:
         row = conn.execute(select(runs.c.subject, runs.c.trigger_ref).where(runs.c.id == run["run_id"])).one()

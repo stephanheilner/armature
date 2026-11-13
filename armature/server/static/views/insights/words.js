@@ -2,7 +2,7 @@
 // node tests can check the wording.
 import {
   MEASURES, STAGES, cap, categoryName, categoryPhrase, changeTypeName, dateRange, delta, figureText, firstName, fixed,
-  halfBy, isNum, monthDay, plural, possessive, pushKindName, repoShort, specialistName,
+  halfBy, isNum, modelName, monthDay, plural, possessive, pushKindName, repoShort, specialistName,
 } from './format.js';
 
 const metricOf = (metrics, id) => (metrics || []).find((metric) => metric.id === id) || null;
@@ -312,8 +312,32 @@ export function modelsAnswer(data) {
   const change = delta(spend.value, spend.previous, MEASURES.spend, days);
   const moved = change && change.dir !== 'flat' ? `, ${change.dir} ${change.text} on the ${days} days before` : '';
   const perPr = isNum(data.cost_per_reviewed_pr_usd?.value) ? ` That is ${figureText(data.cost_per_reviewed_pr_usd.value, 'usd', 2)} per reviewed pull request.` : '';
-  const verdict = (data.comparisons || []).length ? '' : ' No comparison runs have finished yet, so there is no recommendation.';
+  const waiting = data.recommendations || [];
+  const more = waiting.length > 1 ? ` ${plural(waiting.length - 1, 'more recommendation')} ${waiting.length === 2 ? 'waits' : 'wait'} for approval.` : '';
+  const verdict = waiting.length ? ` ${cap(String(waiting[0].sentence || '').trim())}${more}`
+    : (data.comparisons || []).length ? '' : ' No comparison runs have finished yet, so there is no recommendation.';
   return `Reviews cost ${figureText(spend.value, 'usd', 2)}${moved}.${perPr}${verdict}`;
+}
+
+// What a setting reads as: an effort level, or a model's name. None is the review's default effort.
+export function settingWords(variable, value) {
+  if (variable === 'model') return value ? modelName(value) : 'the current model';
+  return value ? `${value} effort` : 'the default effort';
+}
+
+// "Concurrency at high effort instead of xhigh effort", or "Simplicity on Claude Sonnet 4.6 instead of Claude Opus 4.6".
+export function comparisonQuestion(row) {
+  const key = row.variable === 'model' ? 'model' : 'effort';
+  const joiner = key === 'model' ? 'on' : 'at';
+  return `${specialistName(row.specialist)} ${joiner} ${settingWords(key, row.variant?.[key])} instead of ${settingWords(key, row.baseline?.[key])}`;
+}
+
+// The exact change a recommendation applies: "Concurrency: effort from the default to high".
+export function changeWords(change, baseline = {}) {
+  const key = change?.model ? 'model' : 'effort';
+  const from = key === 'model' ? modelName(baseline?.model) : baseline?.effort || 'the default';
+  const to = key === 'model' ? modelName(change.model) : change?.effort;
+  return `${specialistName(change?.specialist)}: ${key} from ${from} to ${to}`;
 }
 
 const PUSH_PHRASE = {

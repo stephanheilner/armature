@@ -56,7 +56,7 @@ from armature.server.db.schema import (
     workflows,
 )
 from armature.server.db.schema import runners as runner_rows
-from armature.server.insights import attribution, candidates
+from armature.server.insights import arms, attribution, candidates
 from armature.server.tools import NONE, Call, ToolError, marks, registry
 from armature.server.tools import github as github_tools
 from armature.server.tools import jira as jira_tools
@@ -84,6 +84,9 @@ GIT_HOST = "github.com"
 GIT_TOOL = "github.git-credential"
 DETAIL_MAX = 2000
 DRY_KEY = "tools.dry_run"
+# The reads a comparison run makes for real. Every other tool answers it from the server and changes nothing.
+ARM_READS = ("github.permission", "github.pr-diff", "jira.get-issue", "review.context")
+ARM_PUSHES = "A comparison run pushes nothing."
 AUTHORS_KEY = "github.push_authors"
 EXCLUDE_KEY = "github.push_exclude"
 CAP_KEY = "github.push_daily_cap"
@@ -276,6 +279,55 @@ def _dry(conn: Connection, run: Any, job: Any) -> bool:
                                                                       job.project_id) is True
 
 
+def _arm(run: Any) -> str | None:
+    """The comparison run's arm, when the run is one."""
+    found = (run.trigger_ref or {}).get("arm_id")
+    return found if isinstance(found, str) else None
+
+
+def _arm_call(engine: Engine, grant: Grant, job: Any, ctx: Call, spec: Any, tool: str, params: dict[str, Any],
+              target: str | None, arm_id: str, now: datetime, ip: str | None) -> dict[str, Any]:
+    """A comparison run's call, recorded in arm mode. A read runs for real. Anything else gets the answer the run
+    needs from the server, so nothing reaches GitHub, Jira, findings, review marks, or the run's outcome."""
+    if tool in ARM_READS:
+        try:
+            result = spec.run(ctx, params)
+        except ToolError as exc:
+            _record(engine, grant, job, tool, "arm", "refused", target, {"error": exc.message}, now, ip)
+            raise BrokerError(exc.status, exc.message) from exc
+        except VendorError as exc:
+            _record(engine, grant, job, tool, "arm", "failed", target, {"error": str(exc)}, now, ip)
+            raise BrokerError(502, str(exc)) from exc
+        if tool == "review.context":
+            # The context names the pull request's files now, so a head that moved would review other code.
+            with engine.connect() as conn:
+                pinned = arms.pinned(conn, arm_id)
+            if pinned is None or result.get("head") != pinned["head"]:
+                _record(engine, grant, job, tool, "arm", "refused", target, {"error": arms.MOVED}, now, ip)
+                raise BrokerError(409, arms.MOVED)
+        _record(engine, grant, job, tool, "arm", "ok", target, None, now, ip)
+        return result
+    with engine.connect() as conn:
+        pinned = arms.pinned(conn, arm_id)
+    if tool in marks.RISK_TOOLS:
+        if pinned is None or pinned["risk"] is None:
+            _record(engine, grant, job, tool, "arm", "refused", target, {"error": arms.NO_RISK}, now, ip)
+            raise BrokerError(409, arms.NO_RISK)
+        result = pinned["risk"]
+    elif tool == "review.marked":
+        result = {"valid": False, "head": pinned["head"] if pinned else None, "source": None}
+    elif tool == "review.is-marked":
+        result = {"valid": False, "head": params["head"]}
+    elif tool == "review.pushable":
+        result = {"pushable": False, "reason": ARM_PUSHES}
+    elif tool == "review.decisions":
+        result = {"recorded": len(params.get("decisions") or [])}
+    else:
+        result = {"dry_run": True, "arm": True, "tool": tool, "params": _redacted(params)}
+    _record(engine, grant, job, tool, "arm", "ok", target, {"params": _redacted(params)}, now, ip)
+    return result
+
+
 def _target(params: dict[str, Any]) -> str | None:
     if params.get("repo"):
         repo = str(params["repo"]).lower()
@@ -419,7 +471,8 @@ def call_tool(engine: Engine, keyring: Keyring, *, public_url: str, token: Any, 
               now: datetime, ip: str | None, transport: httpx.BaseTransport | None = None,
               packs_dir: str | None = None, hub: Any = None, parent_step: Any = None) -> dict[str, Any]:
     """Run one built-in tool for the step the grant names. In a dry run, a tool that only reads runs, and any other
-    is recorded and calls no vendor. A stub-mode test run records every tool.
+    is recorded and calls no vendor. A stub-mode test run records every tool. A comparison run is answered by
+    _arm_call.
 
     The live ``hub`` hears of a run whose risk or outcome a tool changed, and takes the findings review.decisions
     records as the step's own events. Without one, the findings are stored directly. ``parent_step`` names the step
@@ -451,6 +504,9 @@ def call_tool(engine: Engine, keyring: Keyring, *, public_url: str, token: Any, 
         elif tool in ("jira.create", "review.context"):
             ctx.policy = {"project": setting(conn, jira_tools.PROJECT_KEY, job.team_id, job.project_id)}
         held = tool == "github.open-pr" and not marks.may_open(conn, run.id)
+        arm_id = _arm(run)
+    if arm_id is not None:
+        return _arm_call(engine, grant, job, ctx, spec, tool, params, target, arm_id, now, ip)
     if held:
         _record(engine, grant, job, tool, "dry" if dry else "live", "refused", target,
                 {"error": marks.HELD_REASON}, now, ip)
@@ -558,7 +614,10 @@ def git_credential(engine: Engine, keyring: Keyring, *, public_url: str, token: 
     with engine.connect() as conn:
         run, job = _run_job(conn, grant.run_id)
         ctx = _context(conn, keyring, public_url, run, job, grant, "github_app", params, now, transport)
+        mode = "live" if _arm(run) is None else "arm"
         if access == "write":
+            if mode == "arm":
+                raise BrokerError(403, ARM_PUSHES)
             if _dry(conn, run, job):
                 raise BrokerError(403, "A dry run pushes nothing.")
             approved = conn.execute(select(tool_calls.c.target).where(
@@ -577,13 +636,13 @@ def git_credential(engine: Engine, keyring: Keyring, *, public_url: str, token: 
     except ToolError as exc:
         raise BrokerError(exc.status, exc.message) from exc
     except VendorError as exc:
-        _record(engine, grant, job, GIT_TOOL, "live", "failed", repo.lower(), {"error": str(exc)}, now, ip)
+        _record(engine, grant, job, GIT_TOOL, mode, "failed", repo.lower(), {"error": str(exc)}, now, ip)
         raise BrokerError(502, str(exc)) from exc
     if not github_vendor.uses_gh_cli(ctx.config):
         with _minted_lock:
             _minted.setdefault(run.id, []).append((ctx.config.get("api_base") or github_vendor.API, secret,
                                                    transport))
-    _record(engine, grant, job, GIT_TOOL, "live", "ok", repo.lower(), {"access": access}, now, ip)
+    _record(engine, grant, job, GIT_TOOL, mode, "ok", repo.lower(), {"access": access}, now, ip)
     return {"username": "x-access-token", "password": secret}
 
 

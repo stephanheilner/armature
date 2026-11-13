@@ -22,7 +22,7 @@ import tarfile
 import tempfile
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 from urllib.parse import urlsplit
 
 from jinja2 import ChainableUndefined
@@ -35,6 +35,7 @@ from armature.nodes.harness import (
     GIT_VIA_PROXY_ENV,
     HARNESSES,
     MODELS_ENV,
+    OVERRIDES_ENV,
     PROJECT_REPO_ENV,
     PROXY_ENV,
     ROLES_ENV,
@@ -54,6 +55,7 @@ from armature.spec.models import (
     ROLE_KEY,
     SKILL_NAME,
     OutputMode,
+    ReasoningEffort,
     Stage,
 )
 
@@ -113,6 +115,20 @@ def model_env(alias: str, harness: Harness) -> tuple[str, dict[str, str], str | 
         return (str(found["model"]), {str(k): str(v) for k, v in (found.get("env") or {}).items()},
                 provider if isinstance(provider, str) else None, str(found.get("alias") or alias))
     return alias, {name: os.environ[name] for name in harness.credentials if name in os.environ}, None, alias
+
+
+def stage_override(stage_id: str) -> dict[str, Any]:
+    """What the server set for this stage in a comparison run: a model or alias and an effort, or an output that
+    stands in for a stage the comparison doesn't need, so no session starts. Else nothing."""
+    raw = os.environ.get(OVERRIDES_ENV)
+    found = json.loads(raw).get(stage_id) if raw else None
+    if not isinstance(found, dict):
+        return {}
+    if any(not isinstance(found.get(k), str | None) for k in ("model", "alias", "effort")) \
+            or found.get("effort") not in (None, *get_args(ReasoningEffort)) \
+            or not isinstance(found.get("output"), dict | None):
+        raise AgentError(f"The comparison run's override of {stage_id} is not valid.")
+    return {k: v for k, v in found.items() if k in ("model", "alias", "effort", "output") and v is not None}
 
 
 def repo_host(repo: Any) -> str:
@@ -688,8 +704,16 @@ class AgentNode:
         if self._user is not None:
             self._group = pwd.getpwnam(self._user).pw_gid
         harness = HARNESSES[agent.harness]
+        override = stage_override(self._stage.id)
+        if "output" in override:
+            return self._output(json.dumps(override["output"]))
         self.model, credentials, provider, alias = model_env(agent.model, harness)
-        self._cost_fields = {"requested_effort": agent.effort, "provider": provider, "alias": alias}
+        if "alias" in override:
+            self.model, credentials, provider, alias = model_env(override["alias"], harness)
+        elif "model" in override:
+            self.model = override["model"]
+        effort = override.get("effort", agent.effort)
+        self._cost_fields = {"requested_effort": effort, "provider": provider, "alias": alias}
         prompt = _render(agent.prompt, context)
         if not all(CONTEXT_FILE_NAME.fullmatch(name) for name in agent.context_files):
             raise AgentError("A context file name is not valid.")
@@ -727,7 +751,7 @@ class AgentNode:
                 schema = self._stage.output_schema
                 prompt += JSON_NOTE.format(schema=f" matching this JSON Schema: {json.dumps(schema)}" if schema else "")
             allowed, denied = tools(agent.access, agent.allowed_tools, agent.disallowed_tools, add_dirs)
-            launch = Launch(model=self.model, effort=agent.effort, access=agent.access, allowed=allowed,
+            launch = Launch(model=self.model, effort=effort, access=agent.access, allowed=allowed,
                             disallowed=denied, add_dirs=add_dirs, config_dir=config,
                             memory=config / MEMORY_FILE if self._memory else None)
             env = {"HOME": str(home), "TMPDIR": str(tmp), "PATH": os.environ.get("PATH", "/usr/bin:/bin"),

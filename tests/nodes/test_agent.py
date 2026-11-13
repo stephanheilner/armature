@@ -13,6 +13,7 @@ import pytest
 from armature.nodes import agent as agent_module
 from armature.nodes.agent import DENIED_ENV, MODELS_ENV, SKILLS_ENV, AgentError, AgentNode, strip_repo_config
 from armature.nodes.harness import (
+    OVERRIDES_ENV,
     AGENT_DIR_ENV, AGENT_USER_ENV, GIT_ESCAPES, GIT_HOSTS_ENV, READ_TOOLS, SAME_USER_ENV, SESSIONS_ENV, ClaudeCode, Codex, Launch,
 )
 from armature.spec.models import Stage
@@ -46,7 +47,7 @@ def stub(tmp_path, monkeypatch):
     sudo.write_text(f"#!{sys.executable}\n" + SUDO_STUB)
     sudo.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
-    for name in (MODELS_ENV, SKILLS_ENV, AGENT_USER_ENV, AGENT_DIR_ENV, SAME_USER_ENV, SESSIONS_ENV, GIT_HOSTS_ENV,
+    for name in (MODELS_ENV, OVERRIDES_ENV, SKILLS_ENV, AGENT_USER_ENV, AGENT_DIR_ENV, SAME_USER_ENV, SESSIONS_ENV, GIT_HOSTS_ENV,
                  "ANTHROPIC_API_KEY",
                  "CLAUDE_CODE_OAUTH_TOKEN", "GITHUB_TOKEN", "ARMATURE_RUN_ID", "ARMATURE_EVENTS_TOKEN"):
         monkeypatch.delenv(name, raising=False)
@@ -291,6 +292,50 @@ async def test_cost_event_carries_the_bundles_provider_and_alias(stub, tmp_path,
     await AgentNode(stage(), root=tmp_path, emitter=recorder, step_id="review").execute({})
     [cost] = [payload for kind, _, payload in recorder.events if kind == "cost"]
     assert (cost["provider"], cost["alias"]) == ("bedrock", "sonnet") and "requested_effort" not in cost
+
+
+async def test_a_comparison_runs_override_sets_the_stages_model_effort_and_recorded_fields(stub, tmp_path,
+                                                                                        monkeypatch):
+    models = {alias: {"model": f"claude-{alias}-5-5", "provider": "bedrock", "alias": alias,
+                      "env": {"CLAUDE_CODE_OAUTH_TOKEN": f"{alias}-token"}} for alias in ("sonnet", "opus")}
+    monkeypatch.setenv(MODELS_ENV, json.dumps(models))
+    monkeypatch.setenv(OVERRIDES_ENV, json.dumps({"review": {"model": "claude-sonnet-5-5-pinned", "effort": "high"},
+                                                  "other": {"alias": "opus", "effort": "low"}}))
+    recorder = Recorder()
+    await AgentNode(stage(effort="xhigh"), root=tmp_path, emitter=recorder, step_id="review").execute({})
+    [call] = stub.calls()
+    assert call["argv"][call["argv"].index("--model") + 1] == "claude-sonnet-5-5-pinned"
+    assert call["argv"][call["argv"].index("--effort") + 1] == "high"
+    [cost] = [payload for kind, _, payload in recorder.events if kind == "cost"]
+    assert (cost["requested_effort"], cost["alias"], cost["provider"]) == ("high", "sonnet", "bedrock")
+
+    monkeypatch.setenv(OVERRIDES_ENV, json.dumps({"review": {"alias": "opus"}}))
+    recorder = Recorder()
+    await AgentNode(stage(effort="xhigh"), root=tmp_path, emitter=recorder, step_id="review").execute({})
+    argv, env = stub.calls()[-1]["argv"], stub.calls()[-1]["env"]
+    assert argv[argv.index("--model") + 1] == "claude-opus-5-5" and env["CLAUDE_CODE_OAUTH_TOKEN"] == "opus-token"
+    [cost] = [payload for kind, _, payload in recorder.events if kind == "cost"]
+    assert (cost["requested_effort"], cost["alias"]) == ("xhigh", "opus")
+
+
+async def test_a_stand_in_output_answers_the_stage_with_no_session(stub, tmp_path, monkeypatch):
+    schema = {"type": "object", "required": ["level"], "properties": {"level": {"enum": ["low", "high"]}}}
+    monkeypatch.setenv(OVERRIDES_ENV, json.dumps({"review": {"output": {"level": "low", "commit": "a" * 40}}}))
+    recorder = Recorder()
+    node = AgentNode(stage(output_mode="guided_json", output_schema=schema), root=tmp_path, emitter=recorder,
+                     step_id="review")
+    assert await node.execute({}) == {"level": "low", "commit": "a" * 40}
+    assert stub.calls() == [] and recorder.events == []
+    monkeypatch.setenv(OVERRIDES_ENV, json.dumps({"review": {"output": {"level": "medium"}}}))
+    with pytest.raises(ValueError):
+        await AgentNode(stage(output_mode="guided_json", output_schema=schema), root=tmp_path).execute({})
+
+
+async def test_a_malformed_override_fails_the_stage(stub, tmp_path, monkeypatch):
+    monkeypatch.setenv(OVERRIDES_ENV, json.dumps({"review": {"effort": "huge"}}))
+    with pytest.raises(AgentError, match="override"):
+        await AgentNode(stage(), root=tmp_path).execute({})
+    assert stub.calls() == []
 
 
 def git(*args, cwd):

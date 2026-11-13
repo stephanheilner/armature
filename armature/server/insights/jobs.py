@@ -1,5 +1,5 @@
-"""The daily labeling of findings, review comments, and change types, and the weekly clustering of findings, run per
-team by a daemon like the trigger scheduler.
+"""The daily labeling of findings, review comments, and change types, the weekly clustering of findings, and the
+weekly model recommendations, run per team by a daemon like the trigger scheduler.
 
 Each team's next run of each job is a settings row. A server claims a due slot by moving its next run forward with a
 compare-and-set on updated_at, so two servers never run one team's job at once. Tests call tick() themselves.
@@ -34,6 +34,7 @@ from armature.server.insights import (
     comment_labels,
     labeling,
     metrics,
+    scoring,
     taxonomy,
 )
 
@@ -44,7 +45,10 @@ STOP_TIMEOUT_S = 5.0
 # Internal state, never listed with the settings people edit.
 LABEL_SLOT = "_insights.jobs.label"
 CLUSTER_SLOT = "_insights.jobs.cluster"
-SLOTS = (LABEL_SLOT, CLUSTER_SLOT)
+RECOMMEND_SLOT = "_insights.jobs.recommend"
+SLOTS = (LABEL_SLOT, CLUSTER_SLOT, RECOMMEND_SLOT)
+# One slot per experiment, which the comparison runs daemon claims each tick.
+ARM_SLOT_PREFIX = "_insights.arms."
 CAP_SETTING = "insights.label_daily_cap"
 DAILY_CAP = 2000
 CLUSTER_SPAN = timedelta(days=28)
@@ -154,7 +158,8 @@ def cluster(engine: Engine, team_id: str, now: datetime) -> dict[str, int]:
     with engine.begin() as conn:
         rows = conn.execute(select(fc.id, fc.run_id, fc.path, fc.created_at, labels.c.label)
                             .join(labels, (labels.c.subject_id == fc.id) & (labels.c.team_id == fc.team_id))
-                            .where(fc.team_id == team_id, fc.created_at >= since, fc.created_at < now,
+                            .where(fc.team_id == team_id, fc.arm_id.is_(None), fc.created_at >= since,
+                                   fc.created_at < now,
                                    labels.c.subject_kind == "candidate",
                                    labels.c.taxonomy_version == taxonomy.VERSION)).all()
         targets = metrics.run_targets(conn, team_id, {r.run_id for r in rows}) if rows else {}
@@ -207,7 +212,7 @@ def cluster(engine: Engine, team_id: str, now: datetime) -> dict[str, int]:
 
 
 class Jobs:
-    """Every ``interval`` seconds, runs each team's due labeling and clustering slots in turn."""
+    """Every ``interval`` seconds, runs each team's due labeling, clustering, and recommendation slots in turn."""
 
     def __init__(self, engine: Engine, keyring: Keyring, *, clock: Callable[[], datetime] = utcnow,
                  interval: float = TICK_S, transport: Callable[[], httpx.BaseTransport | None] = lambda: None):
@@ -249,5 +254,7 @@ class Jobs:
                     label_team(self.engine, self.keyring, team_id, now, self._transport())
                 if claim(self.engine, team_id, CLUSTER_SLOT, now, next_monday(now)):
                     cluster(self.engine, team_id, now)
+                if claim(self.engine, team_id, RECOMMEND_SLOT, now, next_monday(now)):
+                    scoring.recommend(self.engine, team_id, now)
             except Exception as exc:
                 log.error("insights jobs for team %s failed: %s", team_id, type(exc).__name__)

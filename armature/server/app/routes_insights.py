@@ -11,11 +11,18 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, Query, Request
 from sqlalchemy import Connection, select
 
-from armature.server import rbac
+from armature.server import defs, rbac, risk
 from armature.server.app.deps import Granted, Server, by_team, require, server
 from armature.server.app.http import ApiError, client_ip
-from armature.server.db.schema import gh_repos, people
-from armature.server.insights import metrics, people_admin, taxonomy
+from armature.server.db.schema import eval_experiments, gh_repos, people
+from armature.server.insights import (
+    experiments,
+    metrics,
+    people_admin,
+    recommendations,
+    scoring,
+    taxonomy,
+)
 
 router = APIRouter()
 
@@ -94,7 +101,8 @@ def _cached(team_id: str, route: str, params: tuple[Any, ...], compute: Callable
 def _refusals() -> Iterator[None]:
     try:
         yield
-    except people_admin.PeopleError as exc:
+    except (people_admin.PeopleError, experiments.ExperimentError, recommendations.RecommendationError,
+            defs.DefError) as exc:
         raise ApiError(exc.status, exc.message) from exc
 
 
@@ -228,7 +236,12 @@ def get_models(request: Request, days: str = Query("30", max_length=3),
         w = metrics.window(srv.now(), chosen)
         return {"scope": metrics.scope(w, chosen, None), "specialist": specialist or None,
                 **metrics.models_view(conn, team_id, w, specialist or None)}
-    return _read(srv, team_id, "models", (chosen, specialist or None), compute)
+    found = _read(srv, team_id, "models", (chosen, specialist or None), compute)
+    # The cached answer is the team's, so whether this viewer may approve is added per request.
+    lead, admin = _lead(granted), granted.access.is_admin
+    return {**found, "recommendations": [
+        {**item, "can_approve": scoring.can_approve(item["change"], lead=lead, admin=admin)}
+        for item in found["recommendations"]]}
 
 
 @router.get(f"{BASE}/fixes")
@@ -323,3 +336,87 @@ def delete_person(person_id: str, request: Request,
                             ip=client_ip(request))
     answers.forget_team(granted.target.team_id)
     return {"ok": True}
+
+
+# Comparisons and recommendations
+
+@router.get(BASE + "/models/comparisons/{experiment_id}")
+def get_comparison(experiment_id: str, request: Request,
+                   granted: Granted = Depends(require("viewer", by_team()))) -> dict[str, Any]:
+    srv, team_id = server(request), granted.target.team_id
+
+    def compute(conn: Connection) -> dict[str, Any]:
+        return scoring.detail(conn, experiments.get(conn, team_id, experiment_id))
+    with _refusals():
+        return _read(srv, team_id, "comparison", (experiment_id,), compute)
+
+
+@router.post(BASE + "/models/recommendations/{recommendation_id}/approve")
+def approve_recommendation(recommendation_id: str, request: Request,
+                           granted: Granted = Depends(require(LEAD, by_team(), step_up=True))) -> dict[str, Any]:
+    srv = server(request)
+    with _refusals(), srv.engine.begin() as conn:
+        done = recommendations.approve(conn, granted.target.team_id, recommendation_id, access=granted.access,
+                                       actor_id=granted.user_id, now=srv.now(), ip=client_ip(request),
+                                       catalog=defs.load_catalog(srv.cfg.packs_dir))
+    answers.forget_team(granted.target.team_id)
+    return done
+
+
+@router.post(BASE + "/models/recommendations/{recommendation_id}/dismiss")
+def dismiss_recommendation(recommendation_id: str, request: Request, payload: dict[str, Any] | None = Body(None),
+                           granted: Granted = Depends(require(LEAD, by_team()))) -> dict[str, Any]:
+    srv = server(request)
+    with _refusals(), srv.engine.begin() as conn:
+        done = recommendations.dismiss(conn, granted.target.team_id, recommendation_id,
+                                       (payload or {}).get("reason"), actor_id=granted.user_id, now=srv.now(),
+                                       ip=client_ip(request))
+    answers.forget_team(granted.target.team_id)
+    return done
+
+
+def _choices(conn: Connection, team_id: str) -> dict[str, Any]:
+    """What the Add comparison form offers: each specialist a review-pass runs, with its current setting and the
+    models its provider's aliases name, the efforts, and the defaults a new comparison starts with."""
+    current = {}
+    for specialist in risk.SPECIALISTS:
+        try:
+            setting, provider = experiments.current_setting(conn, team_id, None, specialist)
+        except experiments.ExperimentError:
+            continue
+        named = sorted(set((provider.aliases or {}).values())) if provider is not None else []
+        current[specialist] = {**setting, "models": named}
+    return {"specialists": list(current), "efforts": list(experiments.EFFORTS), "current": current,
+            "defaults": {name: default for name, (_, _, default) in experiments.LIMITS.items()},
+            "lead_limits": experiments.LEAD_LIMITS}
+
+
+@router.get(f"{BASE}/models/experiments")
+def list_experiments(request: Request, granted: Granted = Depends(require(LEAD, by_team()))) -> dict[str, Any]:
+    team_id = granted.target.team_id
+    with server(request).engine.connect() as conn:
+        rows = conn.execute(select(eval_experiments).where(eval_experiments.c.team_id == team_id)
+                            .order_by(eval_experiments.c.created_at.desc(), eval_experiments.c.id)).all()
+        return {"experiments": [experiments.public(r) for r in rows], **_choices(conn, team_id)}
+
+
+@router.post(f"{BASE}/models/experiments")
+def create_experiment(request: Request, payload: dict[str, Any] = Body(...),
+                      granted: Granted = Depends(require(LEAD, by_team()))) -> dict[str, Any]:
+    srv = server(request)
+    with _refusals(), srv.engine.begin() as conn:
+        row = experiments.create(conn, granted.target.team_id, payload, actor_id=granted.user_id, now=srv.now(),
+                                 ip=client_ip(request), is_admin=granted.access.is_admin)
+    answers.forget_team(granted.target.team_id)
+    return {"experiment": experiments.public(row)}
+
+
+@router.post(BASE + "/models/experiments/{experiment_id}/{action}")
+def change_experiment(experiment_id: str, action: str, request: Request,
+                      granted: Granted = Depends(require(LEAD, by_team()))) -> dict[str, Any]:
+    srv = server(request)
+    with _refusals(), srv.engine.begin() as conn:
+        row = experiments.change_status(conn, granted.target.team_id, experiment_id, action,
+                                        actor_id=granted.user_id, ip=client_ip(request))
+    answers.forget_team(granted.target.team_id)
+    return {"experiment": experiments.public(row)}

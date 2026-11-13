@@ -1306,3 +1306,87 @@ def test_armatures_review_comments_never_count_for_the_person_it_posts_as(sqlite
     assert review["review_hours"] == 1.03
     net = next(r for r in metrics.hotspots(team, W30) if r["path"] == "app/src/Net.kt")
     assert net["findings"] == 3
+
+
+# Comparison runs stay out of every measure.
+
+def _comparison(engine, b, target="acme/app#1", when=None, paths=("app/feature/A.kt", "app/feature/B.kt",
+                                                                    "app/feature/C.kt")):
+    """A comparison run of a review of ``target``: arm-mode review calls, three labeled flags, and its spend."""
+    from armature.server.db.schema import eval_arms, eval_experiments
+    when = when or at(11, 3)
+    primary = b._add(runs, project_id=b.project, status="succeeded", started_at=when)
+    experiment = b._add(eval_experiments, specialist="concurrency", variable="effort", baseline={},
+                        variant={"effort": "high"}, sample_rate=1.0, daily_budget_usd=25, max_concurrent_arms=2,
+                        status="running", min_prs=30, created_at=when)
+    arm_id = new_id()
+    run_id = b._add(runs, project_id=b.project, status="succeeded", started_at=when, trigger_ref={"arm_id": arm_id})
+    b._add(eval_arms, id=arm_id, experiment_id=experiment, primary_run_id=primary, arm_run_id=run_id,
+           head_sha="a" * 40, label="variant", status="done", created_at=when)
+    for tool, detail in (("review.decisions", None), ("github.post-review", {"posted": True, "head": "h1b"})):
+        b._add(tool_calls, run_id=run_id, project_id=b.project, step_id=tool, tool=tool, mode="arm", outcome="ok",
+               target=target, detail=detail, created_at=when)
+    flags = [b._add(finding_candidates, project_id=b.project, run_id=run_id, step_key="first/concurrency",
+                    specialist="concurrency", ordinal=i, path=path, line=7, claim="lock leaks", arm_id=arm_id,
+                    created_at=when) for i, path in enumerate(paths)]
+    for flag in flags:
+        b.label("candidate", flag, "concurrency")
+    b.spend(run_id, "first/concurrency", "claude-opus", 3.0, when)
+    return SimpleNamespace(run=run_id, experiment=experiment, flags=flags)
+
+
+def test_comparison_runs_count_in_no_findings_or_people_measure(sqlite_engine, world):
+    before = metrics.findings_view(_team(sqlite_engine, world, since_days=150), W30)
+    by_person = metrics.findings_view(_team(sqlite_engine, world, since_days=150), W30, person_id=world.alice.id)
+    found = _comparison(sqlite_engine, world.b)
+    team = _team(sqlite_engine, world, since_days=150)
+    assert metrics.findings_view(team, W30) == before
+    assert metrics.findings_view(team, W30, person_id=world.alice.id) == by_person
+    assert not {c.row.id for c in team.candidates} & set(found.flags)
+
+
+def test_a_comparison_runs_calls_never_name_the_pull_request_it_reviewed(sqlite_engine, world):
+    found = _comparison(sqlite_engine, world.b)
+    with sqlite_engine.connect() as conn:
+        assert metrics.run_targets(conn, world.team, [found.run]) == {}
+
+
+def test_comparison_spend_is_apart_from_review_spend(sqlite_engine, world):
+    from armature.server.db.schema import eval_judgments
+    found = _comparison(sqlite_engine, world.b)
+    world.b._add(eval_judgments, candidate_id=found.flags[0], experiment_id=found.experiment, valid=True, judge="t",
+                 cost_usd=0.5, created_at=at(11, 3))
+    with sqlite_engine.connect() as conn:
+        view = metrics.models_view(conn, world.team, W30)
+        other = metrics.models_view(conn, world.team, W30, "security")
+    assert view["spend_usd"] == {"value": 1.75, "previous": 2.0}
+    assert view["cost_per_reviewed_pr_usd"] == {"value": 0.875, "previous": 2.0}
+    assert view["comparison_spend_usd"] == {"value": 3.5, "previous": 0.0}
+    assert [s["name"] for s in view["by_specialist"]] == ["correctness", "security", "performance"]
+    assert other["comparison_spend_usd"]["value"] == 0.0
+    [row] = view["comparisons"]
+    assert row["result"] == {"kind": "early", "words": "Too early to tell"} and row["prs"] == 0
+
+
+def test_comparison_flags_are_never_labeled_or_clustered(sqlite_engine, labeled_team):
+    b = Builder(sqlite_engine, (labeled_team, None))
+    b.project = None
+    found = _comparison(sqlite_engine, b, target="acme/android-tree#4", when=NOW - timedelta(days=2))
+    assert jobs.cluster(sqlite_engine, labeled_team, NOW) == {"clusters": 0, "removed": 0, "labeled": 0}
+    with sqlite_engine.begin() as conn:
+        conn.execute(labels.delete().where(labels.c.subject_id.in_(found.flags)))
+        listed = {subject_id for _, subject_id, _ in labeling._unlabeled(conn, labeled_team, 100)}
+    assert not listed & set(found.flags) and len(listed) == 5
+
+
+def test_a_comparison_runs_decisions_never_reach_the_leads_last_decision(sqlite_engine, world):
+    from armature.server.tools import Call
+    from armature.server.tools.context import _decided
+    found = _comparison(sqlite_engine, world.b)
+    with sqlite_engine.begin() as conn:
+        conn.execute(insert(findings).values(id=new_id(), run_id=found.run, project_id=world.project,
+                                             finding_key="0123456789ab", path="app/feature/A.kt", decision="drop",
+                                             created_at=at(11, 3)))
+    call = Call(run_id=new_id(), step_id="context", connection=None, creds={}, now=NOW, project_id=world.project,
+                team_id=world.team, engine=sqlite_engine)
+    assert _decided(call, "acme/app", 1, ["0123456789ab"]) == {}

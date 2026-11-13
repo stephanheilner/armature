@@ -805,6 +805,24 @@ def render_stages(body: str, stages: Any) -> str:
     return out.getvalue()
 
 
+def set_agent_field(body: str, stage_id: str, name: str, value: Any) -> str:
+    """``body`` with one field of a stage's ``agent:`` set, keeping comments, order, and every other key."""
+    data = _yaml().load(body)
+    stages = data.get("stages") if isinstance(data, dict) else None
+    stage = next((s for s in stages if isinstance(s, dict) and s.get("id") == stage_id
+                  and isinstance(s.get("agent"), dict)), None) if isinstance(stages, list) else None
+    if stage is None:
+        raise DefError(409, f"The workflow has no agent stage {stage_id}.")
+    stage["agent"][name] = value
+    out = io.StringIO()
+    dumper = _yaml()
+    sequence, offset = _detect_indent(body)
+    dumper.indent(mapping=2, sequence=sequence, offset=offset)
+    dumper.width = 4096
+    dumper.dump(data, out)
+    return out.getvalue()
+
+
 @dataclass(frozen=True)
 class Kind:
     object_kind: str

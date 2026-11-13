@@ -168,6 +168,63 @@ export function trendChart({ dates, series, label, basis, format, legendLabel = 
   return node;
 }
 
+// A y axis for small counts: whole-number ticks up to 6, else yAxis.
+export function countAxis(max) {
+  const top = Math.max(1, Math.ceil(max));
+  if (top > 6) return yAxis(max);
+  const values = Array.from({ length: top + 1 }, (_, index) => index);
+  return { max: top + 0.25, ticks: values, labels: values.map(String) };
+}
+
+// A dot plot of two measures, one dot per item and series: x and y are numbers, the labels name each axis.
+// series: [{ name, slot, points: [{ x, y, label }] }]. The numbers table under it is the accessible view.
+export function dotPlot({ series, label, xLabel, yLabel, xFormat, yFormat }) {
+  const plot = element('div', { class: 'in-plot' });
+  const all = series.flatMap((item) => item.points.map((point) => ({ ...point, item })))
+    .filter((point) => isNum(point.x) && isNum(point.y));
+  const labels = [...new Set(all.map((point) => point.label))];
+  const valueOf = (item, name, key) => item.points.find((point) => point.label === name)?.[key];
+  const numbers = element('details', { class: 'in-numbers' }, element('summary', {}, 'Show the numbers'),
+    element('div', { class: 'in-table-scroll' }, element('table', { class: 'in-table' },
+      element('caption', { class: 'visually-hidden' }, label),
+      element('thead', {}, element('tr', {}, element('th', { scope: 'col' }, 'Pull request'), series.map((item) => [
+        element('th', { scope: 'col', class: 'num' }, `${item.name}: ${xLabel}`),
+        element('th', { scope: 'col', class: 'num' }, `${item.name}: ${yLabel}`)]))),
+      element('tbody', {}, labels.map((name) => element('tr', {}, element('td', {}, name), series.map((item) => [
+        element('td', { class: 'num' }, xFormat(valueOf(item, name, 'x'))),
+        element('td', { class: 'num' }, yFormat(valueOf(item, name, 'y')))])))))));
+  const node = element('div', { class: 'in-chart' },
+    element('div', { class: 'in-chart-meta' }, legend(series, 'Series'), element('span', { class: 'in-basis' }, `${yLabel} against ${xLabel.toLowerCase()}`)),
+    plot, numbers);
+  whenSized(plot, (width) => {
+    while (plot.firstChild) plot.firstChild.remove();
+    const height = width < 420 ? 200 : 240;
+    const m = { top: 12, right: 16, bottom: 34, left: 40 };
+    const innerW = width - m.left - m.right;
+    const innerH = height - m.top - m.bottom;
+    const xAxis = yAxis(Math.max(0, ...all.map((point) => Number(point.x))));
+    const yAxisFor = countAxis(Math.max(0, ...all.map((point) => Number(point.y))));
+    const x = (v) => m.left + (innerW * Number(v)) / xAxis.max;
+    const y = (v) => m.top + innerH * (1 - Number(v) / yAxisFor.max);
+    const svg = svgEl('svg', { width, height, viewBox: `0 0 ${width} ${height}`, role: 'img', 'aria-label': `${label}. The table under the chart lists every point.` });
+    yAxisFor.ticks.forEach((t, n) => {
+      const ty = Math.round(y(t)) + 0.5;
+      svg.append(svgEl('line', { class: t === 0 ? 'base' : 'grid', x1: m.left, x2: width - m.right, y1: ty, y2: ty }));
+      svg.append(svgEl('text', { class: 'tick', x: m.left - 10, y: ty + 4, 'text-anchor': 'end' }, document.createTextNode(yAxisFor.labels[n])));
+    });
+    xAxis.ticks.forEach((t, n) => {
+      const anchor = n === 0 ? 'start' : n === xAxis.ticks.length - 1 ? 'end' : 'middle';
+      svg.append(svgEl('text', { class: 'tick', x: x(t), y: height - 14, 'text-anchor': anchor }, document.createTextNode(xFormat(t))));
+    });
+    for (const point of all) {
+      svg.append(svgEl('circle', { class: `dot ${fillClass(point.item)}`, cx: x(point.x), cy: y(point.y), r: 4.5 },
+        svgEl('title', {}, document.createTextNode(`${point.label}, ${point.item.name}: ${xFormat(point.x)}, ${yFormat(point.y)}`))));
+    }
+    plot.append(svg);
+  });
+  return node;
+}
+
 // Gridlines only, while the data loads.
 export function chartSkeleton() {
   return element('div', { class: 'in-skel-plot', 'aria-hidden': 'true' });

@@ -774,3 +774,80 @@ def test_an_unreadable_delivery_leaves_the_run_untitled(sqlite_engine, keyring, 
     job_id = _queue(sqlite_engine, clock, world, delivery_id=bad)
     _worker(sqlite_engine, keyring, clock, tmp_path).tick()
     assert _run(sqlite_engine, _get(sqlite_engine, job_id).run_id).summary is None
+
+
+# Comparison runs.
+
+def _arm(engine, clock, world, overrides=None):
+    from armature.server.db.schema import eval_arms, eval_experiments
+    primary_run, experiment_id, arm_id = new_id(), new_id(), new_id()
+    with engine.begin() as conn:
+        conn.execute(insert(runs).values(id=primary_run, team_id=world["team"], status="succeeded",
+                                         started_at=clock()))
+        conn.execute(insert(eval_experiments).values(
+            id=experiment_id, team_id=world["team"], specialist="review", variable="effort", baseline={},
+            variant={"effort": "high"}, sample_rate=1.0, daily_budget_usd=25, max_concurrent_arms=2,
+            status="running", min_prs=30, created_at=clock()))
+        conn.execute(insert(eval_arms).values(id=arm_id, team_id=world["team"], experiment_id=experiment_id,
+                                              primary_run_id=primary_run, head_sha="a" * 40, label="variant",
+                                              overrides=overrides, status="queued", created_at=clock()))
+    return arm_id
+
+
+def test_a_comparison_job_bundles_its_overrides_and_opens_its_run_in_arm_mode(sqlite_engine, keyring, clock, world,
+                                                                              tmp_path, spawned):
+    from armature.server.db.schema import eval_arms, providers
+    _agent_world(sqlite_engine, keyring, clock, world)
+    with sqlite_engine.begin() as conn:
+        conn.execute(update(providers).values(aliases={"review": "claude-sonnet-5-5", "fast": "claude-haiku-5-5"}))
+    forged = '{"review": {"model": "evil"}}'
+    _secret(sqlite_engine, keyring, "ARMATURE_AGENT_OVERRIDES", forged, team_id=world["team"])
+    _setting(sqlite_engine, "env.ARMATURE_AGENT_OVERRIDES", forged, team_id=world["team"])
+    with sqlite_engine.begin() as conn:
+        conn.execute(update(triggers).where(triggers.c.id == world["rule"]).values(
+            config={"secrets": ["API_TOKEN", "ARMATURE_AGENT_OVERRIDES"]}))
+    arm_id = _arm(sqlite_engine, clock, world, {"review": {"alias": "fast", "effort": "high"}})
+    job_id = _job(sqlite_engine, clock, world, version=2, trigger=False, arm_id=arm_id,
+                  concurrency_key=f"acme/app#7#arm:{arm_id}")
+    _worker(sqlite_engine, keyring, clock, tmp_path).tick()
+    env = spawned[0]["env"]
+    assert json.loads(env["ARMATURE_AGENT_OVERRIDES"]) == {"review": {"alias": "fast", "effort": "high"}}
+    assert set(json.loads(env["ARMATURE_AGENT_MODELS"])) == {"review", "fast"}
+    run = _run(sqlite_engine, _get(sqlite_engine, job_id).run_id)
+    assert run.trigger_ref["arm_id"] == arm_id and run.subject is None and run.summary in (None, {})
+    with sqlite_engine.connect() as conn:
+        arm = conn.execute(select(eval_arms).where(eval_arms.c.id == arm_id)).one()
+    assert (arm.arm_run_id, arm.status) == (run.id, "running")
+    _job(sqlite_engine, clock, world, version=2)
+    _worker(sqlite_engine, keyring, clock, tmp_path).tick()
+    assert "ARMATURE_AGENT_OVERRIDES" not in spawned[1]["env"]
+
+
+def test_a_comparison_runs_key_never_supersedes_or_waits_on_its_review(sqlite_engine, keyring, clock, world,
+                                                                       tmp_path):
+    arm_id = _arm(sqlite_engine, clock, world)
+    review = _queue(sqlite_engine, clock, world, supersede=True, cancel_running=True)
+    arm_job = _queue(sqlite_engine, clock, world, key=f"acme/app#7#arm:{arm_id}", arm_id=arm_id)
+    assert _get(sqlite_engine, arm_job).requires == [worker.EVAL_ARM]
+    with sqlite_engine.begin() as conn:
+        conn.execute(update(jobs).where(jobs.c.id == arm_job).values(status="running"))
+    newer = _queue(sqlite_engine, clock, world, supersede=True, cancel_running=True)
+    arm = _get(sqlite_engine, arm_job)
+    assert (arm.status, arm.cancel_requested_at) == ("running", None)
+    assert _get(sqlite_engine, review).status == "superseded"
+    with sqlite_engine.begin() as conn:
+        worker.cancel_key(conn, workflow_id=world["workflow"], key="acme/app#7", now=clock(), reason="closed")
+    assert _get(sqlite_engine, arm_job).cancel_requested_at is None
+    with sqlite_engine.begin() as conn:
+        conn.execute(update(jobs).where(jobs.c.id == newer).values(status="queued", finished_at=None))
+    assert _worker(sqlite_engine, keyring, clock, tmp_path).claim(clock()) == newer
+
+
+def test_a_queued_comparison_run_is_claimable_while_its_review_runs(sqlite_engine, keyring, clock, world, tmp_path):
+    arm_id = _arm(sqlite_engine, clock, world)
+    review = _queue(sqlite_engine, clock, world, supersede=True, cancel_running=True)
+    with sqlite_engine.begin() as conn:
+        conn.execute(update(jobs).where(jobs.c.id == review).values(status="running"))
+    arm_job = _queue(sqlite_engine, clock, world, key=f"acme/app#7#arm:{arm_id}", arm_id=arm_id)
+    _setting(sqlite_engine, worker.CAPABILITIES_KEY, [worker.EVAL_ARM])
+    assert _worker(sqlite_engine, keyring, clock, tmp_path).claim(clock()) == arm_job

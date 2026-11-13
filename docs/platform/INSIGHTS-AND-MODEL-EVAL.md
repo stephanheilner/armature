@@ -339,18 +339,26 @@ type provides, so it runs in that environment, away from the primary.
 ### Scoring
 
 Every experiment includes a control arm that reruns the primary's exact
-settings, pinned by model ID and not by alias. Two identical runs disagree
-by some amount, and that disagreement is the noise floor. A variant counts as
-better or worse only when its gap from the primary exceeds the gap between
-the control and the primary.
+settings, pinned by model ID and not by alias. The variant and the control
+run together, after the primary, under the same conditions, so the effect of
+the change is the variant minus the control, taken per pull request. A
+measure counts only when the mean of those differences is more than twice
+its standard error and the experiment compared at least `min_prs` pull
+requests. The scorer applies this to recall, precision, unique valid
+findings, and cost. A cheaper variant also needs precision that isn't
+significantly worse. The control minus the primary is the environment shift:
+what running later, as a comparison, changes on its own. It's reported and
+never decides a result. See decision 10.
 
 Scoring against the lead's decisions favors the primary, because the lead
 only saw the primary's findings. The scorer uses three sources instead:
 
 1. A matcher pairs findings across arms. It requires the same path and a
    line in the same diff hunk, then checks that the two findings describe the
-   same problem, and pairs them one to one. It stores each match's score and
-   method.
+   same problem, and pairs them one to one. Each arm is matched to the
+   primary first, then the variant's unmatched findings are matched to the
+   control's, so an issue only the two comparison runs found counts once. It
+   stores each match's score and method.
 2. A blinded judge labels the union of all arms' findings in a shuffled order
    with the arm hidden.
 3. Later evidence, such as an escaped defect, confirms or overturns labels.
@@ -464,4 +472,14 @@ this design:
    working.
 9. **People are team-scoped.** `people` carries `team_id`, like every other
    new table.
-
+10. **The effect is the variant minus the control.** An earlier rule
+    counted a variant when its gap from the primary exceeded the control's
+    gap from the primary. With no real effect, the variant and the control
+    are two draws from the same distribution, so the variant's gap is the
+    larger one about half the time, and the rule reports a change that
+    isn't there. Both comparison runs also share conditions the primary
+    lacks: they run later, read the pull request after the primary's review
+    is posted, and run only one specialist. Comparing the variant with the
+    control removes those shared conditions. The per pull request
+    difference, against twice its standard error, measures whether a gap is
+    larger than the runs' own disagreement.

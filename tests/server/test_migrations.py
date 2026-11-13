@@ -1012,3 +1012,99 @@ def test_0032_adds_pull_request_files_and_sync_failures_and_downgrade_drops_them
         assert "gh_sync_state" in insp.get_table_names()
     finally:
         engine.dispose()
+
+
+def test_0033_adds_model_eval_and_arm_mode_and_downgrade_drops_them(db_url):
+    from alembic import command
+
+    from armature.server.db import alembic_config
+    from armature.server.db.schema import eval_arms, eval_experiments, tool_calls
+    eval_arms_table = eval_arms
+    migrate(db_url)
+    engine = make_engine(db_url)
+    team_id, run_id, experiment_id = new_id(), new_id(), new_id()
+    tables = ("eval_experiments", "eval_arms", "eval_matches", "eval_judgments", "eval_scores",
+              "eval_recommendations")
+    try:
+        insp = inspect(engine)
+        for table in tables:
+            assert not {c["name"]: c for c in insp.get_columns(table)}["team_id"]["nullable"]
+        assert {tuple(u["column_names"]) for u in insp.get_unique_constraints("eval_arms")} == {
+            ("experiment_id", "primary_run_id", "label")}
+        assert {tuple(u["column_names"]) for u in insp.get_unique_constraints("eval_scores")} == {
+            ("experiment_id", "arm_label", "scorer_version")}
+        assert {c["name"]: c for c in insp.get_columns("jobs")}["arm_id"]["nullable"]
+        with engine.begin() as conn:
+            conn.execute(insert(teams).values(id=team_id, name="mobile", created_at=utcnow()))
+            conn.execute(insert(runs).values(id=run_id, team_id=team_id, status="running", started_at=utcnow()))
+            conn.execute(insert(tool_calls).values(id=new_id(), run_id=run_id, team_id=team_id, step_id="post",
+                                                   tool="github.post-review", mode="arm", outcome="ok",
+                                                   created_at=utcnow()))
+            experiment = {"id": experiment_id, "team_id": team_id, "specialist": "concurrency", "variable": "effort",
+                          "baseline": {}, "variant": {"effort": "high"}, "sample_rate": 0.2, "daily_budget_usd": 25,
+                          "max_concurrent_arms": 2, "status": "running", "min_prs": 30, "created_at": utcnow()}
+            conn.execute(insert(eval_experiments).values(**experiment))
+            arm = {"team_id": team_id, "experiment_id": experiment_id, "primary_run_id": run_id, "head_sha": "a" * 40,
+                   "label": "variant", "status": "queued", "created_at": utcnow()}
+            conn.execute(insert(eval_arms).values(id=new_id(), **arm))
+            for bad in ({**arm, "label": "control", "status": "paused"}, {**arm, "label": "other"}, arm):
+                with pytest.raises(CHECK_FAILED), conn.begin_nested():
+                    conn.execute(insert(eval_arms).values(id=new_id(), **bad))
+            for bad in ({"variable": "tier"}, {"status": "stopped"}):
+                with pytest.raises(CHECK_FAILED), conn.begin_nested():
+                    conn.execute(insert(eval_experiments).values(**{**experiment, "id": new_id(), **bad}))
+            from armature.server.db.schema import (
+                eval_matches,
+                eval_recommendations,
+                finding_candidates,
+                jobs,
+                llm_calls,
+                workflows,
+            )
+            arm_run, live_run, candidate = new_id(), new_id(), new_id()
+            for run in (arm_run, live_run):
+                conn.execute(insert(runs).values(id=run, team_id=team_id, status="succeeded", started_at=utcnow()))
+                conn.execute(insert(llm_calls).values(id=new_id(), team_id=team_id, run_id=run, seq=1, cost_usd=1,
+                                                      created_at=utcnow()))
+            conn.execute(update(eval_arms_table).where(eval_arms_table.c.label == "variant").values(arm_run_id=arm_run))
+            conn.execute(insert(finding_candidates).values(id=candidate, team_id=team_id, run_id=arm_run,
+                                                           step_key="first/concurrency", specialist="concurrency",
+                                                           ordinal=0, arm_id=new_id(), created_at=utcnow()))
+            conn.execute(insert(tool_calls).values(id=new_id(), run_id=live_run, team_id=team_id, step_id="post",
+                                                   tool="github.post-review", mode="live", outcome="ok",
+                                                   created_at=utcnow()))
+            workflow = new_id()
+            conn.execute(insert(workflows).values(id=workflow, team_id=team_id, scope=team_id, name="review",
+                                                  current_version=1, created_at=utcnow(), updated_at=utcnow()))
+            conn.execute(insert(jobs).values(id=new_id(), team_id=team_id, workflow_id=workflow, status="queued",
+                                             attempts=0, created_at=utcnow(), arm_id=None))
+            recommendation = {"id": new_id(), "team_id": team_id, "experiment_id": experiment_id,
+                              "specialist": "concurrency", "change": {}, "sentence": "s", "state": "maybe",
+                              "created_at": utcnow()}
+            with pytest.raises(CHECK_FAILED), conn.begin_nested():
+                conn.execute(insert(eval_recommendations).values(**recommendation))
+            with pytest.raises(CHECK_FAILED), conn.begin_nested():
+                conn.execute(insert(eval_matches).values(
+                    id=new_id(), team_id=team_id, experiment_id=experiment_id, primary_run_id=run_id,
+                    left_candidate_id=candidate, method="guess", matcher_version="1"))
+    finally:
+        engine.dispose()
+    command.downgrade(alembic_config(db_url), "0032")
+    engine = make_engine(db_url)
+    try:
+        insp = inspect(engine)
+        assert not set(tables) & set(insp.get_table_names())
+        assert "arm_id" not in {c["name"] for c in insp.get_columns("jobs")}
+        with engine.begin() as conn:
+            # The arm's call and spend and its finding go; the live review's rows and the queued job stay.
+            assert [tuple(r) for r in conn.execute(select(tool_calls.c.run_id, tool_calls.c.mode))] == [
+                (live_run, "live")]
+            assert conn.execute(select(text("run_id FROM llm_calls"))).scalars().all() == [live_run]
+            assert conn.execute(select(text("count(*) FROM finding_candidates"))).scalar() == 0
+            assert conn.execute(select(text("count(*) FROM jobs"))).scalar() == 1
+            with pytest.raises(CHECK_FAILED), conn.begin_nested():
+                conn.execute(insert(tool_calls).values(id=new_id(), run_id=run_id, team_id=team_id, step_id="post",
+                                                       tool="slack.post", mode="arm", outcome="ok",
+                                                       created_at=utcnow()))
+    finally:
+        engine.dispose()

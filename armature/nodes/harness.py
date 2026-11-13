@@ -8,6 +8,8 @@ from typing import Protocol
 from armature.events.location import LOCATION_KIND_ENV, LOCATION_LABEL_ENV
 
 MODELS_ENV = "ARMATURE_AGENT_MODELS"
+# A comparison run's per-stage model and effort, set only by the server, as {stage_id: {"model" or "alias", "effort"}}.
+OVERRIDES_ENV = "ARMATURE_AGENT_OVERRIDES"
 SKILLS_ENV = "ARMATURE_SKILLS_DIR"
 ROLES_ENV = "ARMATURE_ROLES_DIR"
 AGENT_USER_ENV = "ARMATURE_AGENT_USER"

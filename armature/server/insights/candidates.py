@@ -57,7 +57,11 @@ def insert_candidates(conn: Connection, run_id: str, rows: Iterable[dict[str, An
             finding_candidates.c.run_id == run_id, finding_candidates.c.step_key.in_({key for key, _ in new})))}
     added = [{"id": new_id(), "run_id": run_id, **row} for key, row in new.items() if key not in stored]
     if added:
-        conn.execute(insert(finding_candidates), added)
+        # A comparison run's candidates carry its arm, so no insights measure counts them.
+        ref = conn.execute(select(runs.c.trigger_ref).where(runs.c.id == run_id)).scalar()
+        arm_id = ref.get("arm_id") if isinstance(ref, dict) else None
+        conn.execute(insert(finding_candidates),
+                     [{**row, "arm_id": arm_id if isinstance(arm_id, str) else None} for row in added])
     return len(added)
 
 

@@ -200,3 +200,76 @@ test('the pull request route reads repo and number, and an unknown repo is a mis
   assert.equal(asked.length, 2);
   assert.ok(words(missing).includes('No such pull request'));
 });
+
+const models = await import(new URL('views/insights/models.js', STATIC));
+const tagged = (node, tag) => {
+  const found = [];
+  const walk = (n) => { if (n.tag === tag) found.push(n); (n.children || []).forEach(walk); };
+  walk(node);
+  return found;
+};
+const buttonsOf = (node) => tagged(node, 'button');
+
+test('a recommendation offers approval by who may approve, and says what happened', async () => {
+  const effort = { id: 'r1', experiment_id: 'e1', sentence: 'Over 30 pull requests, concurrency at high effort found as much as xhigh found.', change: { specialist: 'concurrency', effort: 'high' }, evidence: { prs: 30 }, can_approve: true };
+  const model = { ...effort, id: 'r2', change: { specialist: 'simplicity', model: 'claude-sonnet-4-6' }, can_approve: false };
+  const posted = [];
+  let fail = null;
+  const ctx = { ...context(), post: async (path) => { posted.push(path); if (fail) throw fail; return {}; } };
+  const list = models.recommendationList([effort, model], [{ id: 'e1', baseline: { effort: 'xhigh' } }], ctx);
+  const [first, second] = list.children;
+  assert.ok(words(first).includes('Concurrency: effort from xhigh to high'));
+  assert.deepEqual(buttonsOf(first).map(words), ['Approve change', 'Dismiss']);
+  assert.ok(words(second).includes('Needs an admin to approve'));
+  assert.deepEqual(buttonsOf(second).map(words), ['Dismiss']);
+
+  fail = Object.assign(new Error('Cancelled. Nothing changed.'), { status: 403, payload: { error: 'step_up_required' } });
+  await buttonsOf(first)[0].listeners.click();
+  assert.ok(words(first).includes('Couldn’t approve it. Cancelled. Nothing changed.'));
+  fail = Object.assign(new Error('Forbidden'), { status: 403, payload: { error: 'step_up_required' } });
+  await buttonsOf(first)[0].listeners.click();
+  assert.ok(words(first).includes('Sign in again to approve.'));
+  assert.equal(buttonsOf(first)[0].disabled, false);
+  fail = null;
+  await buttonsOf(first)[0].listeners.click();
+  assert.ok(words(first).includes('Approved. The change applies to new reviews.'));
+  assert.deepEqual(buttonsOf(first), []);
+  assert.ok(posted.at(-1).endsWith('/recommendations/r1/approve'));
+
+  const viewer = models.recommendationList([effort], [], { ...context({ lead: false }), post: async () => ({}) });
+  assert.deepEqual(buttonsOf(viewer), []);
+  assert.ok(words(viewer).includes('A team lead approves this change.'));
+});
+
+test('the add comparison form shows the current setting, leaves it out, and starts only once complete', async () => {
+  const choices = { specialists: ['concurrency'], efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaults: { daily_budget_usd: 25 },
+    current: { concurrency: { alias: 'review', model: 'claude-opus-4-6', effort: 'xhigh', models: ['claude-opus-4-6', 'claude-sonnet-4-6'] } } };
+  const posted = [];
+  const ctx = { ...context({ api: async () => choices }), post: async (path, body) => { posted.push([path, body]); return {}; } };
+  const block = models.addComparison(ctx);
+  const [toggle] = buttonsOf(block);
+  assert.equal(toggle.className || toggle.attributes.class, 'in-button is-quiet');
+  // A browser reads the hidden attribute as the property. This small DOM keeps them apart.
+  find(block, (node) => node.attributes?.id === 'in-add-comparison').hidden = true;
+  await toggle.listeners.click();
+  const start = buttonsOf(block).find((node) => words(node) === 'Start comparison');
+  assert.ok(words(block).includes('spends at most $25 a day'));
+  assert.equal(start.disabled, true);
+  assert.ok(words(block).includes('Choose a reviewer first.'));
+  const selects = tagged(block, 'select');
+  const change = (node, value) => { node.value = value; node.listeners.change(); };
+  change(selects[0], 'concurrency');
+  assert.ok(words(block).includes('Concurrency runs Claude Opus 4.6 at xhigh effort now.'));
+  const options = (node) => tagged(node, 'option').map((option) => option.attributes.value);
+  const valueSelect = () => tagged(block, 'select').at(-1);
+  assert.ok(!options(valueSelect()).includes('xhigh') && options(valueSelect()).includes('high'));
+  assert.equal(start.disabled, true);
+  assert.ok(words(block).includes('Choose what to change it to.'));
+  change(valueSelect(), 'high');
+  assert.equal(start.disabled, false);
+  change(selects[1], 'model');
+  assert.ok(!options(valueSelect()).includes('claude-opus-4-6') && options(valueSelect()).includes('claude-sonnet-4-6'));
+  change(valueSelect(), 'claude-sonnet-4-6');
+  await start.listeners.click();
+  assert.deepEqual(posted[0][1], { specialist: 'concurrency', variable: 'model', variant: 'claude-sonnet-4-6' });
+});

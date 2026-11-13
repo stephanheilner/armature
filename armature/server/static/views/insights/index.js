@@ -220,6 +220,7 @@ export async function render(root, { args, query, signal }) {
     rememberRepo: (id) => remember(REPO_KEY, id),
     lastRepo: () => recall(REPO_KEY),
     api: (path) => api(path),
+    post: (path, body = {}) => api(path, { method: 'POST', body }),
     // An in-page filter: the URL changes in place, so Back leaves the screen instead of undoing each filter.
     setQuery: async (changes, { reload: again = true } = {}) => {
       currentQuery = mergeQuery(currentQuery, changes);

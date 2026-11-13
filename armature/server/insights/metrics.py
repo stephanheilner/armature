@@ -20,6 +20,8 @@ from sqlalchemy import Connection, String, and_, case, cast, func, or_, select, 
 from armature.server.db.schema import (
     candidate_matches,
     connections,
+    eval_experiments,
+    eval_judgments,
     finding_candidates,
     findings,
     gh_check_runs,
@@ -39,8 +41,8 @@ from armature.server.db.schema import (
     runs,
     tool_calls,
 )
+from armature.server.insights import arms, scoring, taxonomy
 from armature.server.insights import candidates as matcher
-from armature.server.insights import taxonomy
 from armature.server.insights.attribution import ARMATURE
 from armature.server.insights.labeling import COMMENT_VERSION
 
@@ -65,6 +67,8 @@ COMMENT_KIND = "review_comment"
 SUBSTANTIVE = "substantive"
 TARGET_TOOLS = ("review.decisions", "github.post-review", "review.record-post")
 POST_TOOLS = ("github.post-review", "review.record-post")
+# A comparison run's tool calls, which never count as a review of their pull request.
+ARM_MODE = "arm"
 HOTSPOTS = 10
 ATTENTION_MAX = 6
 DROPPED_FLAG_ITEMS = 2
@@ -254,7 +258,7 @@ def run_targets(conn: Connection, team_id: str, run_ids: Any) -> dict[str, str]:
         if row.subject and "#" in row.subject:
             targets[row.id] = row.subject.lower()
     for row in conn.execute(select(tool_calls.c.run_id, tool_calls.c.target).where(
-            tool_calls.c.team_id == team_id, tool_calls.c.tool.in_(TARGET_TOOLS),
+            tool_calls.c.team_id == team_id, tool_calls.c.tool.in_(TARGET_TOOLS), tool_calls.c.mode != ARM_MODE,
             tool_calls.c.run_id.in_(run_ids)).order_by(tool_calls.c.created_at)):
         if row.target and "#" in row.target:
             targets[row.run_id] = row.target.lower()
@@ -417,7 +421,7 @@ class Team:
 
     def _runs_for(self, targets: Any) -> Any:
         return union(
-            select(tool_calls.c.run_id).where(tool_calls.c.team_id == self.team_id,
+            select(tool_calls.c.run_id).where(tool_calls.c.team_id == self.team_id, tool_calls.c.mode != ARM_MODE,
                                               tool_calls.c.tool.in_(TARGET_TOOLS), tool_calls.c.target.in_(targets)),
             select(runs.c.id).where(runs.c.team_id == self.team_id, func.lower(runs.c.subject).in_(targets)))
 
@@ -429,7 +433,7 @@ class Team:
             gh_pull_requests.join(gh_repos, g.id == p.repo_row_id)).where(self._loaded)
         reviewed = fc.run_id.in_(self._runs_for(targets))
         chosen = reviewed if pr_id is not None else or_(fc.created_at >= self.since, reviewed)
-        where = [fc.team_id == self.team_id, chosen]
+        where = [fc.team_id == self.team_id, fc.arm_id.is_(None), chosen]
         ids = select(fc.id).where(*where)
         run_ids = select(fc.run_id).where(*where)
         targets = run_targets(conn, self.team_id, run_ids)
@@ -917,14 +921,38 @@ def _specialist(step_key: str | None) -> str:
     return step_key.rsplit("/", 1)[-1].split("#", 1)[0] or "unknown"
 
 
+def _comparison_spend(conn: Connection, team_id: str, w: Window, wanted: Any, specialist: str | None,
+                      ) -> dict[str, float]:
+    """What comparison runs spent on model calls in each period, and what their judge spent."""
+    prev, c, j = w.previous(), llm_calls.c, eval_judgments.c
+    period = case((c.created_at >= w.start, "now"), else_="before").label("period")
+    found = {"now": 0.0, "before": 0.0}
+    for row in conn.execute(select(period, c.step_key, func.coalesce(func.sum(c.cost_usd), 0).label("spend"))
+                            .where(c.team_id == team_id, c.cached.is_(False), c.created_at >= prev.start,
+                                   c.created_at < w.end, c.run_id.in_(arms.arm_runs(team_id)))
+                            .group_by(period, c.step_key)):
+        if wanted(row.step_key):
+            found[row.period] += float(row.spend)
+    judged = case((j.created_at >= w.start, "now"), else_="before").label("period")
+    query = (select(judged, func.coalesce(func.sum(j.cost_usd), 0).label("spend"))
+             .where(j.team_id == team_id, j.created_at >= prev.start, j.created_at < w.end).group_by(judged))
+    if specialist is not None:
+        query = query.where(j.experiment_id.in_(select(eval_experiments.c.id).where(
+            eval_experiments.c.team_id == team_id, eval_experiments.c.specialist == specialist)))
+    for row in conn.execute(query):
+        found[row.period] += float(row.spend)
+    return found
+
+
 def models_view(conn: Connection, team_id: str, w: Window, specialist: str | None = None) -> dict[str, Any]:
-    """Model spend from recorded calls, not cached ones, summed in SQL. Comparisons and recommendations come in
-    phase 4."""
+    """Model spend from recorded calls, not cached ones, summed in SQL, with comparison runs apart, and the
+    comparisons and recommendations waiting for approval."""
     prev = w.previous()
     c = llm_calls.c
     period = case((c.created_at >= w.start, "now"), else_="before").label("period")
     spend = func.coalesce(func.sum(c.cost_usd), 0).label("spend")
-    scoped = (c.team_id == team_id, c.cached.is_(False), c.created_at >= prev.start, c.created_at < w.end)
+    scoped = (c.team_id == team_id, c.cached.is_(False), c.created_at >= prev.start, c.created_at < w.end,
+              arms.not_arm(c.run_id, team_id))
     wanted = (lambda key: True) if specialist is None else (lambda key: _specialist(key) == specialist)
     totals = {"now": 0.0, "before": 0.0}
     by_specialist = {"now": Counter(), "before": Counter()}
@@ -952,11 +980,13 @@ def models_view(conn: Connection, team_id: str, w: Window, specialist: str | Non
         return [{"name": k, "spend_usd": _r(found["now"].get(k, 0.0), 4),
                  "previous": _r(found["before"].get(k, 0.0), 4)} for k in names]
 
+    compared = _comparison_spend(conn, team_id, w, wanted, specialist)
     return {"spend_usd": {"value": _r(totals["now"], 4), "previous": _r(totals["before"], 4)},
-            "comparison_spend_usd": {"value": 0.0, "previous": 0.0},
+            "comparison_spend_usd": {"value": _r(compared["now"], 4), "previous": _r(compared["before"], 4)},
             "cost_per_reviewed_pr_usd": {"value": _r(per_pr["now"], 4), "previous": _r(per_pr["before"], 4)},
             "reviewed_prs": prs["now"], "by_specialist": split(by_specialist), "by_model": split(by_model),
-            "comparisons": [], "recommendations": []}
+            "comparisons": scoring.comparisons(conn, team_id, specialist),
+            "recommendations": scoring.recommendations(conn, team_id, specialist)}
 
 
 def fixes_view() -> dict[str, Any]:

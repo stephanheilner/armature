@@ -78,7 +78,9 @@ def _unlabeled(conn: Connection, team_id: str, limit: int) -> list[tuple[str, st
                                           labels.c.taxonomy_version == taxonomy.VERSION).exists()
 
     rows: list[tuple[str, str, dict[str, Any]]] = []
+    # A comparison run's candidates are judged by the experiment, never labeled.
     for c in conn.execute(select(finding_candidates).where(finding_candidates.c.team_id == team_id,
+                                                           finding_candidates.c.arm_id.is_(None),
                                                            missing("candidate", finding_candidates.c.id))
                           .order_by(finding_candidates.c.created_at, finding_candidates.c.id).limit(limit)):
         rows.append(("candidate", c.id, {"path": c.path, "severity": c.severity, "claim": c.claim, "body": c.body}))
