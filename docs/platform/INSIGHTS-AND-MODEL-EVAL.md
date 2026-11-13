@@ -1,0 +1,442 @@
+# PR insights and model evaluation
+
+Status: in progress, 2026-11-13. Built on branch `pr-insights`, one phase at a time.
+
+This design adds two features to the Armature server that share one data
+store:
+
+- **PR insights** records every pull request in the repositories you choose,
+  including pull requests Armature doesn't review. It measures where
+  development slows down, which mistakes recur, and how much each person
+  contributes, and it opens fix pull requests for recurring problems behind an
+  approval gate.
+- **Model evaluation** records the exact model and effort behind every step
+  and finding. It runs shadow copies of a code review with a different model
+  or effort, and it learns which settings are worth their cost.
+
+Both features feed the same loop. Every run adds evidence, a weekly job turns
+the evidence into proposed changes, and a person approves the changes. That
+loop extends the trace-driven tuning in
+[HQS and self-improvement](../HQS-AND-SELF-IMPROVEMENT.md) from single specs
+to the review process and the developers it serves.
+
+## Goals
+
+1. Track every pull request in a chosen set of GitHub repositories, whether or
+   not Armature reviews it.
+2. For each pull request, record its author, change type, every push and what
+   that push was, review rounds until approval, time lost to merge conflicts,
+   CI results, merge time, and any later revert or bug fix traced back to it.
+3. For each person across repositories, measure what they ship, the quality
+   of what they ship, and the review work they do for others.
+4. Keep every specialist finding, including findings the lead dropped, along
+   with the lead's decision on each one.
+5. Group recurring findings into categories, report them, and fix recurring
+   problems automatically behind an approval gate.
+6. Record the model ID, provider, tier, and requested and reported effort for
+   every step and finding.
+7. Compare models and effort levels on real reviews without touching the real
+   review, and recommend changes to tier and effort settings from the results.
+
+## Non-goals
+
+- A single combined score per person. The person view shows separate scores
+  for shipping, quality, review contribution, and unblocking, so tradeoffs
+  stay visible.
+- A second database or Postgres schema. See [Storage](#storage).
+- Applying any change automatically. Fix pull requests, tier changes, and
+  effort changes all wait for a person's approval.
+
+## What exists today
+
+The scout and the `data` and `correctness` specialists mapped the current
+code. These facts shape the design.
+
+| Area | Current behavior | Consequence |
+| --- | --- | --- |
+| Findings | `findings` (`armature/server/db/schema.py:592`) stores only the lead's decisions. Raw specialist output lives in `run_steps.output`, which events over the size limit cut down (`armature/events/emitter.py:141`). | Findings the lead dropped silently have no row. |
+| Prior decisions | `armature/server/tools/context.py:167` feeds every `findings` row for a `(project_id, finding_key)` to the live lead as "Last decision". | Any new row in `findings` reaches the real review. Specialist candidates and shadow-arm output must go elsewhere. |
+| Finding identity | `finding_key` is the first 12 hex digits of a SHA-1 of the path and claim (`armature/server/tools/review.py:82`). It isn't scoped to a pull request. | Reworded claims get new keys, and the same claim on two pull requests collides. |
+| Webhook deliveries | Deleted after 14 days. Payloads over 1 MiB are stored as NULL (`armature/server/webhooks.py:64`, `:83`, `:1093`). | Pull request history must be pulled out into durable rows when it arrives. |
+| PR author | Read only from the delivery payload (`armature/server/subjects.py:137`). | Lost after 14 days. |
+| Review rounds | `review_marks` keeps one row per approved head, and a later run overwrites it (`armature/server/tools/marks.py:221`). | Rounds have to be counted from posted reviews. |
+| Model attribution | The cost event records the starting tier's model (`armature/runtime/engine.py:845`). The fallback order can retry a failed `large` stage on `tiny` (`armature/nodes/llm.py:549`). Ingest drops `model` (`armature/server/ingest.py:709`). | A step's recorded model can be wrong. |
+| Effort | Passed to the CLI (`armature/nodes/harness.py:90`) and never reported back. Review steps set no effort, so the CLI default applies. | No run records its effort. |
+| Shadow mode | Today "shadow" means a rule records that it would have matched and queues nothing. Dry mode skips `review.decisions` (`armature/server/broker.py:442`). | No mode exists that runs a variant and stores its output. |
+| Environments | A job's environment type comes from its project (`armature/server/environments.py:801`). | A shadow arm needs another way to choose its environment. |
+| Fix-PR guards | `may_open` allows a low- or medium-risk run to open a pull request with no gate (`armature/server/tools/marks.py:356`). The daily push cap counts per branch. | Self-healing needs its own gate and its own cap. |
+
+## Storage
+
+All new data goes in the Armature database as new tables with prefixes
+(`gh_`, `eval_`), in the same SQLAlchemy `MetaData`. The server has one
+engine and no schema translation (`armature/server/db/__init__.py:23`).
+SQLite has no schemas, and `tests/server/test_migrations.py` compares one
+`MetaData` against the migrations. A separate Postgres schema or a Supabase
+instance would add a second connection path for no benefit, because the
+server already provides authentication, team scoping, and the UI.
+
+Every new table follows these rules:
+
+- `team_id` is `NOT NULL`, so `rbac.scope_clause` (`armature/server/rbac.py:108`)
+  can filter it.
+- GitHub database IDs are `BigInteger`, and every column in a unique
+  constraint is `NOT NULL`, because NULLs never collide.
+- Rows are keyed on GitHub's immutable IDs, never on a delivery, so a webhook
+  and a backfill that describe the same object produce one row.
+- Inserts copy the insert, catch `IntegrityError`, then update pattern at
+  `armature/server/tools/marks.py:325`. Updates apply only when the incoming
+  `gh_updated_at` is at least the stored value, so a late webhook can't roll
+  back a newer backfill.
+- Indexed strings are 191 characters or fewer, and timestamps use the UTC
+  `_ts` helper.
+
+The first migration is `0029`. It creates the tables and adds only nullable
+columns to existing tables through `batch_alter_table`, with a full
+downgrade.
+
+### Tables
+
+GitHub history, written from webhooks and from backfill:
+
+| Table | Unique key | Holds |
+| --- | --- | --- |
+| `gh_repos` | `(team_id, gh_repo_id)` | A tracked repository, its optional `project_id`, and whether tracking is on |
+| `gh_pull_requests` | `(team_id, gh_pr_id)` | Number, author's GitHub ID and login at the time, base and head refs, state, created, merged, and closed times, and the merge commit |
+| `gh_pushes` | `(pr_row_id, after_sha)` | `before_sha`, `base_sha`, pusher, push class, the evidence for the class, and its confidence |
+| `gh_reviews` | `(team_id, gh_review_id)` | Reviewer, state, head SHA, submitted time, and comment count |
+| `gh_review_comments` | `(team_id, gh_comment_id)` | Author, path, line, body, and head SHA |
+| `gh_check_runs` | `(team_id, gh_check_run_id)` | Name, head SHA, conclusion, and duration |
+| `gh_pr_commits` | `(team_id, commit_sha)` | Which pull request landed each commit on the base branch |
+| `gh_pr_links` | `(from_pr, to_pr, kind)` | A revert or fix linked to the pull request it corrects, with evidence, confidence, and detector version |
+| `gh_conflict_samples` | `(pr_row_id, sampled_at)` | Polled `mergeable` state, so conflict time is measured from samples |
+| `gh_sync_state` | `(team_id, repo_id, kind)` | The backfill cursor and watermark |
+
+Review data:
+
+| Table | Unique key | Holds |
+| --- | --- | --- |
+| `finding_candidates` | `(run_id, step_key, ordinal)` | Every finding a specialist raised, with the server-computed `finding_key`, path, line, severity, claim, body, and an optional `arm_id` |
+
+A candidate joins to the lead's decision on `(run_id, finding_key)`. A
+candidate with no match was dropped silently or reworded, and the matcher
+records which.
+
+People:
+
+| Table | Unique key | Holds |
+| --- | --- | --- |
+| `people` | `id` | Display name and an optional link to `users` |
+| `person_identities` | `(team_id, kind, value)` | A GitHub numeric ID, a GitHub login (dated, because logins change), a commit email, or a Jira account |
+
+Commit emails of the form `<id>+<login>@users.noreply.github.com` map
+automatically. Other emails are confirmed by hand on the people page.
+
+Labels and categories:
+
+| Table | Unique key | Holds |
+| --- | --- | --- |
+| `taxonomies` | `(team_id, version)` | A set of categories as JSON |
+| `labels` | `(subject_kind, subject_id, taxonomy_version)` | One label for a pull request, push, candidate, finding, or cluster, with confidence and the labeler that produced it |
+| `clusters`, `cluster_members` | Keyed by taxonomy version | Groups of recurring findings |
+
+Labels never live in columns or `CHECK` constraints. A new category set is a
+new taxonomy version and new label rows, and the reports choose a version.
+Relabeling costs a classification pass and no migration.
+
+Model attribution and evaluation:
+
+| Table | Unique key | Holds |
+| --- | --- | --- |
+| `step_configs` | `(run_id, step_key)` | What the server configured when it bundled the job: alias, model ID, provider, tier, and requested effort |
+| `llm_calls` | `(run_id, seq)` | What each call actually used: model ID, tier, attempt index, tokens, and cost, from cost events |
+| `eval_experiments` | `id` | What is being compared, the sampling rate, and the daily budget |
+| `eval_arms` | `(experiment_id, head_sha, label)` | One arm's run, its overrides, and whether it is the control |
+| `eval_matches` | `(experiment_id, candidate_id)` | Which findings match across arms, with the score and method |
+| `eval_scores` | `(arm_id, scorer_version)` | Recall, precision, unique valid findings, cost, and latency per arm |
+
+## PR insights
+
+### Collecting events
+
+A server-side step runs for every delivery from a tracked repository, before
+the 14-day prune. It pulls the delivery's facts into the `gh_` tables and
+doesn't keep the payload. This step is code in the server, not a workflow,
+because a workflow run per event is too slow and costly for an insert.
+
+It handles `pull_request`, `pull_request_review`,
+`pull_request_review_comment`, `check_run`, `check_suite`, and `push`.
+Tracking a repository requires the GitHub App installed with read access to
+pull requests, contents, and checks. A repository doesn't need an Armature
+project to be tracked, so `gh_repos.project_id` is nullable.
+
+A nightly job compares stored rows with the GitHub REST API to fill gaps from
+dropped deliveries.
+
+### Backfill
+
+The `pr-insights-backfill` workflow takes a repository as input. It pages
+through pull requests with `gh api graphql`, writes each pull request and its
+children in one transaction, and saves its cursor in `gh_sync_state`, so it
+can stop and resume. It never deletes a child row because a page left it out.
+
+### Classifying pushes
+
+GitHub's `synchronize` event carries `before` and `after` but no `forced`
+flag, and nothing in the event says why someone pushed. Each push is
+classified when it arrives, and the evidence is stored with the class:
+
+| Class | Rule |
+| --- | --- |
+| Merge from base | The compare status is "ahead", and the new commit has two parents, one of them on the base branch. |
+| Rebase | The compare status is "diverged" or the old head is gone, and the patch IDs match. Checking patch IDs needs a clone in a runner job. |
+| Force push with new content | "Diverged", and the patch IDs differ. |
+| Armature fix | The head matches a `github.push` tool call from an Armature run. |
+| Fix after review or new scope | A heuristic: commits after a review that touch the flagged files count as a fix. Stored as a label with a confidence score. |
+
+The person who clicks GitHub's **Update branch** button is the push's sender,
+so the sender never identifies the class.
+
+Merge-conflict time can't come from events, because GitHub sends nothing
+when a base-branch change creates a conflict, and `mergeable` stays null
+until a background job finishes. A poller samples `mergeable` for open pull
+requests and stores intervals in `gh_conflict_samples`. Conflict time counts
+against the codebase and the process, never against the author.
+
+### Counting review rounds
+
+One round is one distinct pull request head that received a posted review.
+For Armature, that is a `github.post-review` or `review.record-post` tool call
+with `posted: true`. For people, it is a `pull_request_review` submitted
+event, counted per reviewer per head. Reruns, superseded jobs, and canceled
+jobs count as attempts, not rounds. Heads that Armature pushed count as
+automatic fix rounds.
+
+### Change type
+
+The linked Jira issue type decides the change type when there is one. A
+classification stage labels the rest as a bug fix, enhancement, new feature,
+code maintenance, or platform maintenance, with a confidence score.
+
+### Escaped defects
+
+When a pull request merges, `gh_pr_commits` records which commits it landed.
+For a squash merge, that is the merge commit. For a rebase merge, it is the
+range of the base-branch push.
+
+A later revert links back directly. A later bug fix is blamed against its
+parent commit with `git blame -w -M -C` and an ignore-revisions file, so moved
+and reformatted code doesn't point at the wrong pull request. For fixes that
+only delete lines, the deleted lines are blamed in the parent. Blame results
+are stored as candidates with a confidence score. Only an explicit revert or
+issue link marks one as confirmed.
+
+### Per-person view
+
+| Area | Measures |
+| --- | --- |
+| Shipping | Merged pull requests by change type, weighted by size |
+| Quality | Review rounds per pull request, findings the lead kept per round, and confirmed escaped defects, all adjusted for size and type |
+| Review contribution | Reviews submitted, diff size reviewed, response time to review requests, substantive comments, and an estimated review time |
+| Unblocking | Fixes to hotspot files and platform maintenance work |
+
+GitHub doesn't record time spent reviewing. The estimate combines the span
+from a review's first comment to its submission with the size of the diff.
+A classifier separates substantive comments from nits. A reviewer whose three
+comments each catch a real bug ranks above one who approves many pull
+requests with no comments.
+
+Per-person views require the `team_lead` role or higher
+(`armature/server/rbac.py:55`).
+
+### Recurring findings
+
+The weekly `finding-patterns` workflow labels new candidates and human review
+comments with the current taxonomy, clusters them by category and code area,
+and writes a report with these sections:
+
+- The most frequent categories per repository and per person, and how they
+  change over time
+- Hotspot files, ranked by findings, conflicts, and churn
+- Each specialist's overrule rate: how often the lead dropped its findings
+- Findings the lead dropped that later turned into an escaped defect
+
+### Self-healing
+
+For each cluster you approve in the report, the `self-heal` workflow chooses
+the most permanent fix that works:
+
+1. A deterministic check, such as a SwiftLint or Detekt rule or a CI check
+2. A one-time sweep that fixes existing instances
+3. A change to the review prompt, a specialist, or the repository's
+   `CLAUDE.md`
+4. Guidance for authors
+
+The existing guards aren't enough on their own, so `self-heal` adds these:
+
+- An unconditional human gate before `github.push` and `github.open-pr`,
+  with `review.risk` called before the gate so the ordering check in
+  `may_open` holds
+- A daily cap per repository on `github.open-pr`
+- The cluster ID in the branch name, and no second pull request while one
+  for that cluster is still open
+- Draft pull requests only
+
+## Model evaluation
+
+### Recording what actually ran
+
+These changes make every step record the model and effort that produced its
+output:
+
+1. `_execute_with_escalation` returns the tier, model, and effort that
+   succeeded, plus every attempt with its own tokens.
+2. The cost event carries model, tier, and provider. Ingest writes one
+   `llm_calls` row per call.
+3. The stream parser keeps the CLI's reported `effort` from its init message
+   and `modelUsage` from its result. `modelUsage` gives per-model totals that
+   include subagents.
+4. At bundle time (`armature/server/worker.py:518`), the server writes
+   `step_configs` with the resolved model ID and provider for each alias.
+5. A finding links to the model that raised it through `raised_by`, which
+   names the specialist's step. `findings.step_id` names the decisions step,
+   which doesn't help here.
+
+Review steps should also set effort explicitly, so the recorded requested
+effort isn't null.
+
+### Shadow arms
+
+An arm is a second run of the review on the same pull request head with one
+setting changed. Reusing the code-review workflow unchanged would break the
+real review in three ways:
+
+- The arm's `marked` step ends it as soon as the primary marks the head.
+- `review/context` gives the arm the primary's findings and decisions, so the
+  arms aren't independent.
+- The arm's job shares the code-review concurrency key, so it cancels the
+  real job.
+
+Arms therefore run in a new job-level arm mode that the broker checks next to
+dry mode. In arm mode:
+
+- Reads are allowed.
+- `review.decisions` and `review.risk` write rows tagged with the `arm_id`,
+  to `finding_candidates` and the `eval_` tables, never to `findings`.
+- Every GitHub and Jira write is refused and logged.
+- The job's concurrency key is the code-review key plus the arm ID.
+- `ref` is pinned to the primary's head, and `marked` is skipped.
+- The arm reads the primary's stored `context` output and doesn't fetch it
+  live.
+- The primary's risk level and specialist panel are pinned, so the arms
+  differ only in model and effort.
+
+An arm job declares a `requires` capability that only the arm environment
+type provides, so it runs in that environment, away from the primary.
+`context._decided`, `subjects.py`, and the stats queries exclude arm rows.
+
+### Scoring
+
+Every experiment includes a control arm that reruns the primary's exact
+settings, pinned by model ID and not by alias. Two identical runs disagree
+by some amount, and that disagreement is the noise floor. A variant counts as
+better or worse only when its gap from the primary exceeds the gap between
+the control and the primary.
+
+Scoring against the lead's decisions favors the primary, because the lead
+only saw the primary's findings. The scorer uses three sources instead:
+
+1. A matcher pairs findings across arms. It requires the same path and a
+   line in the same diff hunk, then checks that the two findings describe the
+   same problem, and pairs them one to one. It stores each match's score and
+   method.
+2. A blinded judge labels the union of all arms' findings in a shuffled order
+   with the arm hidden.
+3. Later evidence, such as an escaped defect, confirms or overturns labels.
+
+Each arm gets recall, precision, unique valid findings, cost, and latency.
+
+### Experiment design
+
+- Vary one setting at a time, per specialist. Two models times four effort
+  levels times nine specialists is 72 combinations, which is too many to
+  learn from.
+- Start with the most expensive question for each kind of specialist. For
+  `concurrency` and `correctness`, test whether xhigh beats high. For
+  `simplicity` and `conventions`, test whether Sonnet matches Opus.
+- Sample a share of reviews at random, so easy pull requests aren't
+  overrepresented.
+- Each experiment has a daily budget. Arms stop starting when it's spent.
+
+### Recommendations
+
+The weekly job reads `eval_scores` and writes recommendations in this form:
+"Over 40 pull requests, `concurrency` at high found everything xhigh found at
+60% of the cost." Each recommendation is a proposed change to the tier
+configuration behind an approval gate. The playbook's run log applies the
+same rule to the interactive agent team.
+
+## Workflows and server work
+
+| Piece | Kind | Trigger |
+| --- | --- | --- |
+| Event collection | Server code | Every delivery from a tracked repository |
+| Conflict poller and nightly gap fill | Server code | Schedule |
+| `pr-insights` | Workflow | Webhook rule on `pull_request` opened, synchronized, or closed |
+| `pr-insights-backfill` | Workflow | Run once per repository |
+| `finding-patterns` | Workflow | Weekly schedule |
+| `self-heal` | Workflow | Started from an approved cluster |
+| `model-eval` | Server code plus arm mode | Sampled code-review runs |
+| Insights pages | Server UI | Extends the subject and trends pages (`armature/server/static/views/subject.js`, `trends.js`) |
+
+One copy of each workflow serves every repository, with the repository as an
+input. Separate copies would drift apart and would need separate edits for
+every taxonomy change.
+
+## Phases
+
+| Phase | Delivers | Why first |
+| --- | --- | --- |
+| 0. Attribution fixes | Correct model on escalated calls, effort and `modelUsage` reported, `step_configs` and `llm_calls`, explicit effort on review steps | Every later comparison depends on it, and each piece is small |
+| 1. Candidates and categories | `finding_candidates` from a new per-finding event, a backfill from untruncated `run_steps.output`, taxonomy v1, labels on existing findings | Shows whether existing findings cluster into anything useful |
+| 2. GitHub collection | `gh_` tables, collection at ingest, backfill workflow, people and identities, push classification | Data for every pull request, reviewed or not |
+| 3. Reports and pages | `finding-patterns`, the insights pages, and per-person views | The first thing you read every week |
+| 4. Shadow arms | Arm mode, arm environment type, matcher, scorer, and recommendations | Needs phase 0 attribution |
+| 5. Self-healing | `self-heal` with its gate and caps | Needs trusted clusters from phase 3 |
+
+## Existing bugs found during the design
+
+These defects affect current runs, so they're worth fixing independent of
+this design:
+
+- The fallback order in `armature/nodes/llm.py:549` retries a failed stage on
+  lower tiers first, so a failed `large` stage can produce `tiny` output.
+- A `finding_key` collision across two pull requests in one project feeds the
+  wrong "Last decision" to the lead (`armature/server/tools/context.py:167`).
+- `total_cost_usd` may count a resumed session's earlier spend twice. This
+  one is unconfirmed.
+
+## Decisions
+
+1. **Retention.** Human review comment bodies are nulled after 180 days, set
+   by the `insights.comment_retention_days` setting. Counts, lengths, labels,
+   and every metric are kept indefinitely. Labels are computed long before
+   the bodies expire, so nothing a report reads is lost.
+2. **Repositories without a project.** A repository is tracked through
+   `gh_repos` and needs no Armature project. Requiring a project would mean
+   creating projects for teams Armature doesn't serve.
+3. **Arm environment.** Arm jobs declare the `eval-arm` runner capability.
+   Any environment type or runner that provides it can run arms. The intended
+   setup is a dedicated AWS environment type, which keeps arms independent of
+   the primary review. The capability also works with a local runner for
+   testing.
+4. **Experiment budget.** Each experiment has a `daily_budget_usd` field
+   with a default of 25 USD. Arms stop starting for the day once the spend
+   recorded in `llm_calls` reaches it.
+5. **Effort on review steps.** Phase 0 leaves review effort unset and records
+   the effort the CLI reports. Setting it explicitly would change production
+   reviews before there is evidence for any value. Experiments vary it
+   instead.
+6. **Escalation order.** A failed tier escalates only to higher tiers. The
+   current order also tries lower tiers, which contradicts the documented
+   behavior that `guided_json` escalates to the next tier.
