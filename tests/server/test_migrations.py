@@ -934,3 +934,54 @@ def test_0030_adds_candidates_and_labels_and_downgrade_drops_them(db_url):
         assert not added & set(inspect(engine).get_table_names())
     finally:
         engine.dispose()
+
+
+def test_0031_adds_github_history_and_people_and_downgrade_drops_them(db_url):
+    from alembic import command
+
+    from armature.server.db import alembic_config
+    added = {"gh_repos", "gh_pull_requests", "gh_pushes", "gh_reviews", "gh_review_comments", "gh_check_runs",
+             "gh_pr_commits", "gh_pr_links", "gh_conflict_samples", "gh_sync_state", "people", "person_identities"}
+    migrate(db_url)
+    engine = make_engine(db_url)
+    try:
+        insp = inspect(engine)
+        assert added <= set(insp.get_table_names())
+        assert {tuple(u["column_names"]) for u in insp.get_unique_constraints("gh_repos")} == {
+            ("team_id", "gh_repo_id"), ("team_id", "full_name")}
+        assert {tuple(u["column_names"]) for u in insp.get_unique_constraints("gh_pushes")} == {
+            ("pr_row_id", "after_sha")}
+        assert {tuple(u["column_names"]) for u in insp.get_unique_constraints("person_identities")} == {
+            ("team_id", "kind", "value")}
+        assert {tuple(i["column_names"]) for i in insp.get_indexes("gh_pull_requests")} == {
+            ("team_id", "repo_row_id", "number"), ("team_id", "author_person_id", "created_at_gh"),
+            ("team_id", "state")}
+        for table in added:
+            assert not {c["name"]: c for c in insp.get_columns(table)}["team_id"]["nullable"], table
+        assert "body" not in {c["name"] for c in insp.get_columns("gh_review_comments")}
+        for table in ("gh_reviews", "gh_pushes"):
+            source = {c["name"]: c for c in insp.get_columns(table)}["actor_source"]
+            assert not source["nullable"] and "github" in str(source["default"]), table
+        assert "head_repo_gh_id" in {c["name"] for c in insp.get_columns("gh_pull_requests")}
+        for table in ("gh_reviews", "gh_review_comments", "gh_check_runs", "gh_pr_commits"):
+            assert ["pr_row_id"] in [i["column_names"] for i in insp.get_indexes(table)], table
+        assert ["to_pr_row_id"] in [i["column_names"] for i in insp.get_indexes("gh_pr_links")]
+        checks = {(table, c["name"]) for table in ("gh_pull_requests", "people", "person_identities", "gh_pushes",
+                                                   "gh_reviews", "gh_pr_links", "gh_conflict_samples",
+                                                   "gh_sync_state")
+                  for c in insp.get_check_constraints(table)}
+        assert checks >= {("gh_pull_requests", "ck_gh_pull_requests_state"), ("people", "ck_people_kind"),
+                          ("person_identities", "ck_person_identities_kind"), ("gh_pushes", "ck_gh_pushes_source"),
+                          ("gh_pushes", "ck_gh_pushes_actor_source"), ("gh_reviews", "ck_gh_reviews_actor_source"),
+                          ("gh_pr_links", "ck_gh_pr_links_kind"),
+                          ("gh_conflict_samples", "ck_gh_conflict_samples_mergeable"),
+                          ("gh_sync_state", "ck_gh_sync_state_kind")}
+    finally:
+        engine.dispose()
+    command.downgrade(alembic_config(db_url), "0030")
+    engine = make_engine(db_url)
+    try:
+        assert not added & set(inspect(engine).get_table_names())
+        assert "finding_candidates" in inspect(engine).get_table_names()
+    finally:
+        engine.dispose()

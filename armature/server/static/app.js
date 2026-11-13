@@ -50,6 +50,7 @@ const VIEW_LOADERS = {
   webhook: () => import('./views/webhooks.js'),
   triggers: () => import('./views/triggers.js'),
   trigger: () => import('./views/triggers.js'),
+  repos: () => import('./views/repos.js'),
   workflows: () => import('./views/workflows.js'),
   workflow: () => import('./views/workflows.js'),
   resident: () => import('./views/residents.js'),

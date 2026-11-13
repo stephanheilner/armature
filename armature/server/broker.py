@@ -56,7 +56,7 @@ from armature.server.db.schema import (
     workflows,
 )
 from armature.server.db.schema import runners as runner_rows
-from armature.server.insights import candidates
+from armature.server.insights import attribution, candidates
 from armature.server.tools import NONE, Call, ToolError, marks, registry
 from armature.server.tools import github as github_tools
 from armature.server.tools import jira as jira_tools
@@ -486,6 +486,8 @@ def call_tool(engine: Engine, keyring: Keyring, *, public_url: str, token: Any, 
         elif tool == "github.open-pr":
             marks.opened(conn, grant.run_id, result)
         _write(conn, grant, job, tool, "live", outcome, target, detail, now, ip)
+    if tool in attribution.REVIEW_TOOLS:
+        attribution.claim_reviews(engine, job.team_id, target, detail, now)
     if tool == "review.decisions":
         parent = parent_step if isinstance(parent_step, str) and STEP.fullmatch(parent_step) else None
         if not result["findings"]:

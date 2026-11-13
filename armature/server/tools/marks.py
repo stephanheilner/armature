@@ -222,7 +222,10 @@ def review_detail(params: dict[str, Any], result: dict[str, Any]) -> dict[str, A
     """What a live github.post-review call keeps on its row: the head it judged and whether it approved it."""
     posted = result.get("posted") is True
     approved = posted and (result.get("findings_state") or {}).get("approved_head") == params["head"]
-    return {"head": params["head"], "number": params["number"], "posted": posted, "approved": approved}
+    detail = {"head": params["head"], "number": params["number"], "posted": posted, "approved": approved}
+    if posted and isinstance(result.get("review_id"), int):
+        detail["review_id"] = result["review_id"]
+    return detail
 
 
 def post_detail(params: dict[str, Any]) -> dict[str, Any]:

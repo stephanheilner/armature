@@ -14,6 +14,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Column,
+    Date,
     DateTime,
     Float,
     ForeignKey,
@@ -72,6 +73,14 @@ RESIDENT_STATES = ("idle", "paused", "closed")
 RESIDENT_EVENT_KINDS = ("request", "ask", "schedule", "signal", "idle", "custom")
 TRIGGER_POLL_STATUSES = ("ok", "error", "skipped")
 TRIGGER_SEEN_OUTCOMES = ("queued", "seeded", "shadow", "skipped")
+GH_PR_STATES = ("open", "closed", "merged")
+PERSON_KINDS = ("human", "bot")
+IDENTITY_KINDS = ("github_id", "github_login", "email", "jira_account", "armature")
+GH_PUSH_SOURCES = ("webhook", "sync")
+GH_ACTOR_SOURCES = ("github", "armature")
+GH_LINK_KINDS = ("revert", "fix")
+GH_MERGEABLE = ("mergeable", "conflicting", "unknown")
+GH_SYNC_KINDS = ("backfill", "poll", "conflicts", "gap_fill")
 
 INSTANCE_SCOPE = "*"
 
@@ -761,6 +770,239 @@ cluster_members = Table(
     Column("subject_id", String(64), nullable=False),
     _ts("created_at"),
     UniqueConstraint("cluster_id", "subject_kind", "subject_id"),
+)
+
+# GitHub history a team tracks, from webhooks and the sync service. Rows key on GitHub's IDs, never on a delivery.
+gh_repos = Table(
+    "gh_repos", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("gh_repo_id", BigInteger, nullable=False),
+    Column("full_name", String(191), nullable=False),
+    Column("project_id", String(36), ForeignKey("projects.id")),
+    Column("connection_id", String(36), ForeignKey("connections.id")),
+    Column("enabled", Boolean, nullable=False, default=True),
+    Column("backfill_since", Date),
+    _ts("created_at"),
+    _ts("updated_at"),
+    UniqueConstraint("team_id", "gh_repo_id"),
+    UniqueConstraint("team_id", "full_name"),
+)
+
+people = Table(
+    "people", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("display_name", String(191), nullable=False),
+    Column("kind", String(8), nullable=False),
+    Column("user_id", String(36), ForeignKey("users.id")),
+    _ts("created_at"),
+    _ts("updated_at"),
+    CheckConstraint(_in("kind", PERSON_KINDS), name="kind"),
+)
+
+person_identities = Table(
+    "person_identities", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("person_id", String(36), ForeignKey("people.id"), nullable=False),
+    Column("kind", String(16), nullable=False),
+    Column("value", String(191), nullable=False),
+    Column("verified", Boolean, nullable=False, default=False, server_default=false()),
+    _ts("first_seen"),
+    _ts("last_seen"),
+    UniqueConstraint("team_id", "kind", "value"),
+    Index(None, "person_id"),
+    CheckConstraint(_in("kind", IDENTITY_KINDS), name="kind"),
+)
+
+gh_pull_requests = Table(
+    "gh_pull_requests", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("repo_row_id", String(36), ForeignKey("gh_repos.id"), nullable=False),
+    Column("gh_pr_id", BigInteger, nullable=False),
+    Column("number", Integer, nullable=False),
+    Column("title", String(512)),
+    Column("author_person_id", String(36), ForeignKey("people.id")),
+    Column("author_gh_id", BigInteger, nullable=False),
+    Column("author_login", String(191), nullable=False),
+    Column("state", String(16), nullable=False),
+    Column("draft", Boolean, nullable=False, default=False, server_default=false()),
+    Column("base_ref", String(255)),
+    Column("head_ref", String(255)),
+    Column("head_repo_gh_id", BigInteger),
+    Column("head_sha", String(64)),
+    Column("base_sha", String(64)),
+    Column("merge_commit_sha", String(64)),
+    Column("merge_method", String(16)),
+    Column("additions", Integer),
+    Column("deletions", Integer),
+    Column("changed_files", Integer),
+    _ts("created_at_gh"),
+    _ts("closed_at_gh", nullable=True),
+    _ts("merged_at_gh", nullable=True),
+    Column("merged_by_gh_id", BigInteger),
+    _ts("gh_updated_at"),
+    Column("jira_key", String(64)),
+    _ts("created_at"),
+    _ts("updated_at"),
+    UniqueConstraint("team_id", "gh_pr_id"),
+    Index(None, "team_id", "repo_row_id", "number"),
+    Index(None, "team_id", "author_person_id", "created_at_gh"),
+    Index(None, "team_id", "state"),
+    CheckConstraint(_in("state", GH_PR_STATES), name="state"),
+)
+
+# push_class stays NULL until the sync service classifies the push.
+gh_pushes = Table(
+    "gh_pushes", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("pr_row_id", String(36), ForeignKey("gh_pull_requests.id"), nullable=False),
+    Column("before_sha", String(64), nullable=False),
+    Column("after_sha", String(64), nullable=False),
+    Column("base_sha", String(64)),
+    Column("forced", Boolean),
+    Column("pusher_gh_id", BigInteger),
+    Column("pusher_login", String(191)),
+    Column("pusher_person_id", String(36), ForeignKey("people.id")),
+    # armature when a github.push call names the commit, else github.
+    Column("actor_source", String(16), nullable=False, default="github", server_default="github"),
+    _ts("pushed_at"),
+    Column("source", String(16), nullable=False),
+    Column("push_class", String(32)),
+    Column("class_confidence", Float),
+    Column("class_evidence", JSON),
+    Column("classifier_version", String(64)),
+    _ts("created_at"),
+    UniqueConstraint("pr_row_id", "after_sha"),
+    Index(None, "team_id", "push_class"),
+    CheckConstraint(_in("source", GH_PUSH_SOURCES), name="source"),
+    CheckConstraint(_in("actor_source", GH_ACTOR_SOURCES), name="actor_source"),
+)
+
+gh_reviews = Table(
+    "gh_reviews", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("pr_row_id", String(36), ForeignKey("gh_pull_requests.id"), nullable=False),
+    Column("gh_review_id", BigInteger, nullable=False),
+    Column("reviewer_person_id", String(36), ForeignKey("people.id")),
+    Column("reviewer_gh_id", BigInteger, nullable=False),
+    Column("reviewer_login", String(191), nullable=False),
+    # armature when a review call Armature recorded matches it, whatever login it posted under, else github.
+    Column("actor_source", String(16), nullable=False, default="github", server_default="github"),
+    Column("state", String(32), nullable=False),
+    Column("head_sha", String(64)),
+    _ts("submitted_at", nullable=True),
+    Column("body_length", Integer, nullable=False, default=0, server_default="0"),
+    Column("comment_count", Integer),
+    Column("url", String(512)),
+    _ts("created_at"),
+    _ts("updated_at"),
+    UniqueConstraint("team_id", "gh_review_id"),
+    Index(None, "pr_row_id"),
+    CheckConstraint(_in("actor_source", GH_ACTOR_SOURCES), name="actor_source"),
+)
+
+# The comment's text stays on GitHub.
+gh_review_comments = Table(
+    "gh_review_comments", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("pr_row_id", String(36), ForeignKey("gh_pull_requests.id"), nullable=False),
+    Column("gh_comment_id", BigInteger, nullable=False),
+    Column("gh_review_id", BigInteger),
+    Column("author_person_id", String(36), ForeignKey("people.id")),
+    Column("author_gh_id", BigInteger, nullable=False),
+    Column("author_login", String(191), nullable=False),
+    Column("path", Text),
+    Column("line", Integer),
+    Column("head_sha", String(64)),
+    _ts("created_at_gh"),
+    _ts("updated_at_gh"),
+    Column("deleted", Boolean, nullable=False, default=False, server_default=false()),
+    Column("body_length", Integer, nullable=False, default=0, server_default="0"),
+    Column("url", String(512)),
+    Column("in_reply_to", BigInteger),
+    _ts("created_at"),
+    UniqueConstraint("team_id", "gh_comment_id"),
+    Index(None, "pr_row_id"),
+)
+
+gh_check_runs = Table(
+    "gh_check_runs", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("pr_row_id", String(36), ForeignKey("gh_pull_requests.id")),
+    Column("gh_check_run_id", BigInteger, nullable=False),
+    Column("repo_row_id", String(36), ForeignKey("gh_repos.id"), nullable=False),
+    Column("name", String(191), nullable=False),
+    Column("head_sha", String(64), nullable=False),
+    Column("status", String(32), nullable=False),
+    Column("conclusion", String(32)),
+    _ts("started_at", nullable=True),
+    _ts("completed_at", nullable=True),
+    _ts("created_at"),
+    UniqueConstraint("team_id", "gh_check_run_id"),
+    Index(None, "team_id", "repo_row_id", "head_sha"),
+    Index(None, "pr_row_id"),
+)
+
+gh_pr_commits = Table(
+    "gh_pr_commits", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("repo_row_id", String(36), ForeignKey("gh_repos.id"), nullable=False),
+    Column("commit_sha", String(64), nullable=False),
+    Column("pr_row_id", String(36), ForeignKey("gh_pull_requests.id"), nullable=False),
+    _ts("created_at"),
+    UniqueConstraint("team_id", "repo_row_id", "commit_sha"),
+    Index(None, "pr_row_id"),
+)
+
+gh_pr_links = Table(
+    "gh_pr_links", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("from_pr_row_id", String(36), ForeignKey("gh_pull_requests.id"), nullable=False),
+    Column("to_pr_row_id", String(36), ForeignKey("gh_pull_requests.id"), nullable=False),
+    Column("kind", String(16), nullable=False),
+    Column("evidence", JSON),
+    Column("confidence", Float, nullable=False),
+    Column("detector_version", String(64), nullable=False),
+    _ts("created_at"),
+    UniqueConstraint("from_pr_row_id", "to_pr_row_id", "kind"),
+    Index(None, "to_pr_row_id"),
+    CheckConstraint(_in("kind", GH_LINK_KINDS), name="kind"),
+)
+
+gh_conflict_samples = Table(
+    "gh_conflict_samples", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("pr_row_id", String(36), ForeignKey("gh_pull_requests.id"), nullable=False),
+    _ts("sampled_at"),
+    Column("mergeable", String(16), nullable=False),
+    Column("merge_state", String(32)),
+    UniqueConstraint("pr_row_id", "sampled_at"),
+    CheckConstraint(_in("mergeable", GH_MERGEABLE), name="mergeable"),
+)
+
+gh_sync_state = Table(
+    "gh_sync_state", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("repo_row_id", String(36), ForeignKey("gh_repos.id"), nullable=False),
+    Column("kind", String(16), nullable=False),
+    Column("cursor", Text),
+    _ts("watermark", nullable=True),
+    _ts("next_run_at", nullable=True),
+    Column("last_error", Text),
+    _ts("updated_at"),
+    UniqueConstraint("team_id", "repo_row_id", "kind"),
+    CheckConstraint(_in("kind", GH_SYNC_KINDS), name="kind"),
 )
 
 runner_keys = Table(
