@@ -4,7 +4,7 @@ import { test } from 'node:test';
 const STATIC = new URL('../../../armature/server/static/', import.meta.url);
 const { NAV_LABELS, NAV_PARENT, NAV_SECTIONS, sectionFor, tabsFor, visibleSections } = await import(new URL('nav.js', STATIC));
 
-const EVERY_VIEW = ['overview', 'gates', 'runs', 'subjects', 'trends', 'teams', 'projects', 'status', 'workflows', 'workflow-guide', 'roles', 'packs',
+const EVERY_VIEW = ['overview', 'gates', 'runs', 'subjects', 'trends', 'insights', 'teams', 'projects', 'status', 'workflows', 'workflow-guide', 'roles', 'packs',
   'setup', 'users', 'secrets', 'runner-keys', 'runners', 'aws', 'webhooks', 'repos', 'triggers', 'settings'];
 
 test('every sidebar view is in exactly one section', () => {

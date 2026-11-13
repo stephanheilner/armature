@@ -325,6 +325,36 @@ def backfill_candidates_cmd(config: Path | None = ConfigOption):
                f"{counts['none']} unmatched. Skipped {counts['truncated']} truncated step outputs.")
 
 
+@server_app.command("insights-demo")
+def insights_demo_cmd(
+    team: str = typer.Option(..., "--team", help="The demo team's slug. The team is made when no team has it"),
+    force: bool = typer.Option(False, "--force", help="Seed even though the database holds teams that aren't demo "
+                                                      "teams. Never writes into those teams"),
+    config: Path | None = ConfigOption,
+):
+    """For development only: fill a demo team with six months of invented GitHub history, findings, and model spend,
+    so every Insights screen has data.
+
+    A demo team is one this command made, marked by its insights.demo setting. The command refuses while the database
+    holds any other team unless --force, never writes into a team that isn't a demo team, and replaces the demo
+    team's earlier invented history when run again.
+    """
+    from armature.server.db import make_engine, utcnow
+    from armature.server.insights import demo
+
+    cfg = _load(config)
+    engine = make_engine(cfg.database_url)
+    try:
+        try:
+            counts = demo.seed(engine, team, utcnow(), force=force)
+        except demo.Refused as exc:
+            _fail(str(exc))
+    finally:
+        engine.dispose()
+    typer.echo(f"Seeded demo team {team}: {counts['pull_requests']} pull requests, {counts['reviews']} reviews, "
+               f"{counts['flags']} flags, {counts['runs']} runs, and {counts['llm_calls']} model calls.")
+
+
 @server_app.command("label-findings")
 def label_findings_cmd(
     team: str = typer.Option(..., "--team", help="The team, by slug or name"),
