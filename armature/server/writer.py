@@ -74,6 +74,7 @@ class RunChange:
     end: tuple[str, datetime, str | None] | None = None
     steps: dict[str, StepChange] = field(default_factory=dict)
     findings: list[dict[str, Any]] = field(default_factory=list)
+    candidates: list[dict[str, Any]] = field(default_factory=list)
     llm_calls: list[dict[str, Any]] = field(default_factory=list)
     artifacts: dict[str, dict[str, Any]] = field(default_factory=dict)
     summary: dict[str, Any] | None = None
@@ -290,6 +291,7 @@ def _merge_run(into: RunChange, change: RunChange) -> None:
     for key, step in change.steps.items():
         merge_step(into.steps.setdefault(key, StepChange(step_id=step.step_id)), step)
     into.findings.extend(change.findings)
+    into.candidates.extend(change.candidates)
     into.llm_calls.extend(change.llm_calls)
     into.artifacts.update(change.artifacts)
     if change.summary:
@@ -367,8 +369,8 @@ def _apply_run(conn: Connection, run_id: str, change: RunChange) -> None:
                      .values(status="running", finished_at=None))
     for key, step in change.steps.items():
         _upsert_step(conn, run_id, key, step)
-    if change.findings:
-        conn.execute(insert(findings), [{"id": new_id(), "run_id": run_id, **f} for f in change.findings])
+    if change.candidates or change.findings:
+        _record_findings(conn, run_id, change)
     if change.llm_calls:
         _insert_llm_calls(conn, run_id, change.llm_calls)
     for name, artifact in change.artifacts.items():
@@ -379,6 +381,18 @@ def _apply_run(conn: Connection, run_id: str, change: RunChange) -> None:
         # Imported here, since the broker imports ingest, which imports this module.
         from armature.server import broker
         broker.run_ended(run_id)
+
+
+def _record_findings(conn: Connection, run_id: str, change: RunChange) -> None:
+    # Imported here, since the matcher's module imports ingest, which imports this module.
+    from armature.server.insights import candidates
+
+    added = candidates.store(conn, run_id, change.candidates) if change.candidates else 0
+    if change.findings:
+        conn.execute(insert(findings), [{"id": new_id(), "run_id": run_id, **f} for f in change.findings])
+    # Candidates that arrive after the run's decisions match them now, not only at the next backfill.
+    if change.findings or added:
+        candidates.rematch(conn, run_id)
 
 
 def _insert_llm_calls(conn: Connection, run_id: str, calls: list[dict[str, Any]]) -> None:

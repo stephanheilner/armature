@@ -117,6 +117,8 @@ def _merge_carry_forward(target: dict, carry: dict) -> None:
 _GLOBAL_TRACES_DB = Path("~/.armature/traces.db")
 
 HEARTBEAT_S = 60.0
+MAX_CANDIDATES = 50
+CANDIDATE_FIELDS = ("path", "line", "severity", "blocking", "claim", "body", "suggestion")
 
 # (harness id, stage id, branch index, branch count) for the fan-out branch running in this task.
 _FAN_OUT_BRANCH: ContextVar[tuple[int, str, int, int] | None] = ContextVar(
@@ -221,6 +223,20 @@ class Harness:
             payload["parent_step"] = self._event_parent_step
         self._events.emit(kind, step_id, **payload)
 
+    def _emit_candidates(self, stage: Stage, result: dict[str, Any], role: str) -> None:
+        """One ``candidate`` event per finding an agent stage reported, so none is lost to a truncated step_end.
+
+        A retried or looped stage emits again under the same ordinals, and the server keeps the first attempt's rows.
+        """
+        found = result.get("findings")
+        if not self._events.enabled or not isinstance(found, list):
+            return
+        specialist = role if role != stage.id else stage.agent.role or stage.id
+        for ordinal, item in enumerate(found[:MAX_CANDIDATES]):
+            if isinstance(item, dict):
+                self._emit("candidate", stage.id, ordinal=ordinal, specialist=specialist,
+                           **{k: item[k] for k in CANDIDATE_FIELDS if k in item})
+
     def _emit_step_failed(self, stage: Stage, exc: BaseException) -> None:
         self._emit("step_failed", stage.id, type=type(exc).__name__, reason=str(exc))
 
@@ -272,12 +288,13 @@ class Harness:
     async def _tool_env(self, stage, adapter) -> dict[str, str]:
         """A built-in pack step's grant to call the server's tools, for that step's child only."""
         from armature.packs import is_builtin
-        from armature.packs.tool import TOKEN_ENV, URL_ENV, request_grant
+        from armature.packs.tool import PARENT_ENV, TOKEN_ENV, URL_ENV, request_grant
         url, engine = os.environ.get(URL_ENV), self._engine_key
         if not is_builtin(adapter.pack_dir) or not url or not engine or not self._events.enabled:
             return {}
         tools = [adapter.name.replace("/", ".", 1)]
-        return {TOKEN_ENV: await asyncio.to_thread(request_grant, url, self._events.token, stage.id, tools, engine)}
+        token = await asyncio.to_thread(request_grant, url, self._events.token, stage.id, tools, engine)
+        return {TOKEN_ENV: token, **({PARENT_ENV: self._event_parent_step} if self._event_parent_step else {})}
 
     def __init__(
         self,
@@ -714,17 +731,19 @@ class Harness:
                             )
                         # Reserved now so concurrent fan-out branches see it, then corrected to the sessions run.
                         self._llm_call_count += 1
+                        _role = _agent_role(stage, context)
                         _agent_node = AgentNode(
                             stage, root=self._session_dir / "agents", step_id=stage.id,
                             emitter=(SimpleNamespace(emit=self._emit, redact=self._events.redact)
                                      if self._events.enabled else None),
-                            fields={"role": _agent_role(stage, context)},
+                            fields={"role": _role},
                         )
                         try:
                             result = await _agent_node.execute(context)
                         finally:
                             self._total_cost_usd += _agent_node.total_cost_usd
                             self._llm_call_count += _agent_node.sessions - 1
+                        self._emit_candidates(stage, result, _role)
                         self._get_provenance().update({k: f"stage:{stage.id}" for k in result})
                         await self._record_trace(TraceRecord(
                             run_id=self._run_id,

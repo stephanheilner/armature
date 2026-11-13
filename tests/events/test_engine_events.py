@@ -15,6 +15,7 @@ from armature.events.env import child_env
 from armature.runtime.engine import Harness
 from armature.spec.models import (
     Adapter,
+    AgentStep,
     HarnessSpec,
     LoopConfig,
     ModelTierConfig,
@@ -159,6 +160,63 @@ async def test_cost_event_marks_a_cache_hit(reader, tmp_path):
     events = _flush_and_read(harness, reader)
     cost = next(e for e in events if e["kind"] == "cost")["payload"]
     assert cost["cached"] is True and cost["model"] == "gpt-4o-mini"
+
+
+async def test_an_agent_stage_emits_one_candidate_per_finding_capped(reader, tmp_path):
+    findings = [{"path": "a.py", "line": 3, "severity": "high", "blocking": True, "claim": "c", "body": "b",
+                 "suggestion": "s", "extra": "dropped"}, "not a finding",
+                *({"path": "b.py", "claim": f"c{i}"} for i in range(300))]
+    spec = HarnessSpec(name="events-candidates", stages=[
+        Stage(id="correctness", agent=AgentStep(model="review", role="correctness", prompt="review")),
+        Stage(id="plain", agent=AgentStep(model="review", prompt="p"), depends_on=["correctness"])])
+    harness = Harness(spec=spec, session_dir=tmp_path, traces_db=tmp_path / "t.db")
+    with patch("armature.nodes.agent.AgentNode.execute", side_effect=[{"findings": findings}, {"content": "x"}]):
+        await harness.run({})
+    events = _flush_and_read(harness, reader)
+    candidates = [e for e in events if e["kind"] == "candidate"]
+    assert len(candidates) == engine_module.MAX_CANDIDATES - 1
+    assert {e["step_id"] for e in candidates} == {"correctness"}
+    first = candidates[0]["payload"]
+    assert first == {
+        "ordinal": 0, "specialist": "correctness", "path": "a.py", "line": 3, "severity": "high", "blocking": True,
+        "claim": "c", "body": "b", "suggestion": "s"}
+    assert [e["payload"]["ordinal"] for e in candidates[:2]] == [0, 2]
+    assert candidates[-1]["payload"]["ordinal"] == engine_module.MAX_CANDIDATES - 1
+    kinds = [e["kind"] for e in events if e.get("step_id") == "correctness"]
+    assert kinds.index("candidate") < kinds.index("step_end")
+
+
+async def test_each_fan_out_branch_emits_its_own_candidates_under_its_role(reader, tmp_path):
+    spec = HarnessSpec(
+        name="events-fanned-candidates",
+        stages=[
+            Stage(id="source", adapter="roles"),
+            Stage(id="specialists", agent=AgentStep(model="review", prompt="review as {{ item.name }}"),
+                  partition_source="{{ source.roles }}", partition_key="item", fan_out=2, depends_on=["source"]),
+        ],
+        adapters={"roles": Adapter(name="roles", type="script", parse="json",
+                                   cmd="echo '{\"roles\": [{\"name\": \"correctness\"}, {\"name\": \"security\"}]}'")},
+    )
+    harness = Harness(spec=spec, session_dir=tmp_path, traces_db=tmp_path / "t.db")
+    with patch("armature.nodes.agent.AgentNode.execute",
+               side_effect=lambda context: {"findings": [{"claim": context["item"]["name"]}]}):
+        await harness.run({})
+    events = _flush_and_read(harness, reader)
+    found = sorted((e["payload"]["branch"], e["payload"]["ordinal"], e["payload"]["specialist"], e["payload"]["claim"])
+                   for e in events if e["kind"] == "candidate")
+    assert found == [(0, 0, "correctness", "correctness"), (1, 0, "security", "security")]
+
+
+async def test_findings_that_are_not_a_list_emit_no_candidates(reader, tmp_path):
+    spec = HarnessSpec(name="events-no-candidates", stages=[
+        Stage(id="correctness", agent=AgentStep(model="review", role="correctness", prompt="review"))])
+    harness = Harness(spec=spec, session_dir=tmp_path, traces_db=tmp_path / "t.db")
+    with patch("armature.nodes.agent.AgentNode.execute", return_value={"findings": {"claim": "c"}}):
+        result = await harness.run({})
+    events = _flush_and_read(harness, reader)
+    assert not [e for e in events if e["kind"] == "candidate"]
+    assert result["correctness"] == {"findings": {"claim": "c"}}
+    assert [e["payload"].get("status") for e in events if e["kind"] == "run_end"] == ["succeeded"]
 
 
 async def test_on_event_assigned_after_construction_still_forwards(reader, tmp_path):

@@ -27,6 +27,8 @@ from armature.nodes.agent import SAFE_GIT
 from armature.nodes.harness import AGENT_USER_ENV, TOOLS_VIA_PROXY_ENV
 
 TOKEN_ENV = "ARMATURE_TOOL_TOKEN"
+# The step that called this step's workflow, so the server files what the tool records under the full step key.
+PARENT_ENV = "ARMATURE_TOOL_PARENT_STEP"
 URL_ENV = "ARMATURE_TOOLS_URL"
 WITH_ENV = "ARMATURE_WITH"
 WITH_FILE_ENV = "ARMATURE_WITH_FILE"
@@ -86,7 +88,9 @@ def request_grant(url: str, run_token: str, step: str, tools: list[str], engine:
 
 
 def call(tool: str, params: dict[str, Any], transport: httpx.BaseTransport | None = None) -> dict[str, Any]:
-    return _post(f"/api/tools/{tool}", {"params": params}, os.environ.get(TOKEN_ENV), transport=transport)
+    parent = os.environ.get(PARENT_ENV)
+    body = {"params": params, **({"parent_step": parent} if parent else {})}
+    return _post(f"/api/tools/{tool}", body, os.environ.get(TOKEN_ENV), transport=transport)
 
 
 def helper(access: str) -> str:

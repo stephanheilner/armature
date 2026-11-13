@@ -905,3 +905,32 @@ def test_0029_adds_llm_calls_and_downgrade_drops_it(db_url):
         assert "llm_calls" not in inspect(engine).get_table_names()
     finally:
         engine.dispose()
+
+
+def test_0030_adds_candidates_and_labels_and_downgrade_drops_them(db_url):
+    from alembic import command
+
+    from armature.server.db import alembic_config
+    added = {"finding_candidates", "candidate_matches", "taxonomies", "labels", "clusters", "cluster_members"}
+    migrate(db_url)
+    engine = make_engine(db_url)
+    try:
+        insp = inspect(engine)
+        assert added <= set(insp.get_table_names())
+        assert {tuple(u["column_names"]) for u in insp.get_unique_constraints("finding_candidates")} == {
+            ("run_id", "step_key", "ordinal")}
+        assert {tuple(u["column_names"]) for u in insp.get_unique_constraints("candidate_matches")} == {
+            ("candidate_id", "matcher_version", "match_ordinal")}
+        assert {tuple(u["column_names"]) for u in insp.get_unique_constraints("labels")} == {
+            ("team_id", "subject_kind", "subject_id", "taxonomy_version")}
+        assert ["finding_id"] in [i["column_names"] for i in insp.get_indexes("candidate_matches")]
+        for table in added:
+            assert not {c["name"]: c for c in insp.get_columns(table)}["team_id"]["nullable"], table
+    finally:
+        engine.dispose()
+    command.downgrade(alembic_config(db_url), "0029")
+    engine = make_engine(db_url)
+    try:
+        assert not added & set(inspect(engine).get_table_names())
+    finally:
+        engine.dispose()

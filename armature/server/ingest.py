@@ -55,6 +55,7 @@ from armature.server.db.schema import (
     workflows,
 )
 from armature.server.live import LocalBroker, event_message, summary_message
+from armature.server.tools import review
 from armature.server.writer import EventWriter, StepChange, step_key, sweep_lost
 
 log = logging.getLogger(__name__)
@@ -82,6 +83,9 @@ KIND = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 EID = re.compile(r"^([A-Za-z0-9_-]{1,64}):(\d{1,18})$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 MAX_RAISED_BY = 20
+# Per step, as the engine caps them.
+MAX_CANDIDATES = 50
+MAX_BRANCH = 10_000
 MAX_ATTEMPTS = 16
 MAX_MODELS = 16
 MODEL_USAGE_FIELDS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
@@ -367,6 +371,25 @@ def finding_row(project_id: str | None, step_id: str | None, now: datetime, payl
             "fix_sha": fix_sha if isinstance(fix_sha, str) and SHA.fullmatch(fix_sha) else None}
 
 
+def candidate_row(team_id: str, project_id: str | None, key: str, step_id: str, now: datetime,
+                  payload: dict[str, Any]) -> dict[str, Any] | None:
+    """The finding_candidates row a ``candidate`` event makes, or None when its ordinal is out of range."""
+    ordinal = _index(payload.get("ordinal"))
+    if ordinal is None or not 0 <= ordinal < MAX_CANDIDATES:
+        return None
+    path, claim = _nul_free(payload.get("path"), 4096), _nul_free(payload.get("claim"), 2000)
+    body = _nul_free(payload.get("body"), 60_000)
+    line = _index(payload.get("line"))
+    blocking = payload.get("blocking")
+    return {"team_id": team_id, "project_id": project_id, "step_key": key,
+            "specialist": _nul_free(payload.get("specialist"), 64) or step_id[:64], "ordinal": ordinal,
+            "finding_key": review.finding_key({"path": path, "claim": claim, "body": body}), "path": path,
+            "line": line if line is not None and 0 <= line < 2 ** 31 else None,
+            "severity": _nul_free(payload.get("severity"), 16),
+            "blocking": blocking if isinstance(blocking, bool) else None, "claim": claim, "body": body,
+            "suggestion": _nul_free(payload.get("suggestion"), 60_000), "created_at": now}
+
+
 def _nul_free(value: Any, limit: int) -> str | None:
     """Text for an llm_calls column, without the NUL characters Postgres rejects."""
     return _text(value.replace("\x00", ""), limit) if isinstance(value, str) else None
@@ -413,6 +436,9 @@ def llm_call_row(team_id: str, seq: int, key: str | None, now: datetime, payload
 def store_findings(engine: Engine, keyring: Keyring, run_id: str, step_id: str, payloads: list[dict[str, Any]],
                    now: datetime) -> None:
     """The findings rows of ``payloads``, redacted as ingest redacts, for a run no live hub holds."""
+    # Imported here, since the matcher's module imports this one.
+    from armature.server.insights import candidates
+
     with engine.begin() as conn:
         row = conn.execute(select(runs.c.team_id, runs.c.project_id).where(runs.c.id == run_id)).first()
         if row is None or not payloads:
@@ -421,6 +447,7 @@ def store_findings(engine: Engine, keyring: Keyring, run_id: str, step_id: str, 
         conn.execute(insert(findings), [{"id": new_id(), "run_id": run_id,
                                          **finding_row(row.project_id, step_id, now, utf8(redact(p, hidden)))}
                                         for p in payloads])
+        candidates.rematch(conn, run_id)
 
 
 # The run fields only server code writes, which a live run's in-memory summary takes from the row.
@@ -775,7 +802,16 @@ class LiveHub:
             summary["output_tokens"] = (summary["output_tokens"] or 0) + tokens_out
             changed = changed or bool(cost or tokens_in or tokens_out)
         elif kind == "finding":
-            change.findings.append(finding_row(state.project_id, step_id, now, payload))
+            key = step_key(step_id, parent) if step_id is not None else None
+            change.findings.append(finding_row(state.project_id, key, now, payload))
+        elif kind == "candidate" and step_id is not None:
+            branch = _index(payload.get("branch"))
+            # A fan-out branch's findings are kept apart from its siblings', which reuse the same ordinals.
+            key = step_key(step_id if branch is None or not 0 <= branch < MAX_BRANCH else f"{step_id}#{branch}",
+                           parent)
+            row = candidate_row(state.team_id, state.project_id, key, step_id, now, payload)
+            if row is not None:
+                change.candidates.append(row)
         elif kind == "summary":
             patch = summary_patch(payload)
             if summary.get("outcome_source") == "server":
@@ -893,27 +929,30 @@ class LiveHub:
         if stored is not None:
             self._loop.call_soon_threadsafe(self._server_wrote, stored)
 
-    def server_findings(self, run_id: str, step_id: str, payloads: list[dict[str, Any]]) -> None:
+    def server_findings(self, run_id: str, step_id: str, payloads: list[dict[str, Any]],
+                        parent: str | None = None) -> None:
         """Record findings server code decided as the run's own ``finding`` events. Safe to call from any thread.
 
         A run the hub holds takes them as if its runner sent them, so open pages see them. Any other run gets the
-        findings rows only.
+        findings rows only. ``parent`` is the step that called the workflow ``step_id`` is in.
         """
         if self.running and self._loop is not None and run_id in self._runs:
-            self._loop.call_soon_threadsafe(self._server_findings, run_id, step_id, payloads)
+            self._loop.call_soon_threadsafe(self._server_findings, run_id, step_id, payloads, parent)
             return
-        store_findings(self.engine, self.keyring, run_id, step_id, payloads, self.clock())
+        store_findings(self.engine, self.keyring, run_id, step_key(step_id, parent), payloads, self.clock())
 
-    def _server_findings(self, run_id: str, step_id: str, payloads: list[dict[str, Any]]) -> None:
+    def _server_findings(self, run_id: str, step_id: str, payloads: list[dict[str, Any]],
+                         parent: str | None = None) -> None:
         state = self._runs.get(run_id)
         now = self.clock()
         if state is None:
             # The run left the hub after the call was handed over, so its rows are written off the loop instead.
-            self._loop.run_in_executor(None, store_findings, self.engine, self.keyring, run_id, step_id, payloads,
-                                       now)
+            self._loop.run_in_executor(None, store_findings, self.engine, self.keyring, run_id,
+                                       step_key(step_id, parent), payloads, now)
             return
         for payload in payloads:
-            self._accept(state, "finding", step_id, now, now, utf8(redact(payload, state.secrets)))
+            self._accept(state, "finding", step_id, now, now,
+                         utf8(redact({**payload, "parent_step": parent} if parent else payload, state.secrets)))
 
     def _server_wrote(self, stored: dict[str, Any]) -> None:
         state = self._runs.get(stored["id"])

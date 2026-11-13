@@ -62,6 +62,14 @@ def test_a_tool_posts_its_with_and_prints_only_the_result(server, monkeypatch, c
     assert json.loads(request.content) == {"params": {"channel": "C1", "text": "hi"}}
 
 
+def test_a_tool_in_a_called_workflow_names_the_step_that_called_it(server, monkeypatch, capsys):
+    monkeypatch.setenv(tool_cli.WITH_ENV, json.dumps({"channel": "C1", "text": "hi"}))
+    monkeypatch.setenv(tool_cli.PARENT_ENV, "first")
+    assert tool_cli.main(["slack.post"]) == 0
+    [request] = server
+    assert json.loads(request.content) == {"params": {"channel": "C1", "text": "hi"}, "parent_step": "first"}
+
+
 def test_a_refusal_fails_the_step_and_a_bad_name_never_reaches_the_server(server, monkeypatch, capsys):
     monkeypatch.setenv(tool_cli.WITH_ENV, "{}")
     assert tool_cli.main(["jira.comment"]) == 1
@@ -376,7 +384,8 @@ async def test_a_tool_step_in_a_called_workflow_signs_with_the_root_runs_key(tmp
     bin_dir.mkdir()
     fake = bin_dir / "armature"
     fake.write_text(f"#!{sys.executable}\nimport json, os\n"
-                    "print(json.dumps({'token': os.environ.get('ARMATURE_TOOL_TOKEN')}))\n")
+                    "print(json.dumps({'token': os.environ.get('ARMATURE_TOOL_TOKEN'),"
+                    " 'parent': os.environ.get('ARMATURE_TOOL_PARENT_STEP')}))\n")
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -401,7 +410,7 @@ async def test_a_tool_step_in_a_called_workflow_signs_with_the_root_runs_key(tmp
     finally:
         reader.close()
     assert asked == [("publish", ["slack.post"], ("root-run", "secret"))]
-    assert result["review"] == {"token": "atg_publish"}
+    assert result["review"] == {"token": "atg_publish", "parent": "review"}
 
 
 async def test_a_script_step_never_inherits_standard_input(tmp_path):

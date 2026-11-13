@@ -56,11 +56,13 @@ from armature.server.db.schema import (
     workflows,
 )
 from armature.server.db.schema import runners as runner_rows
+from armature.server.insights import candidates
 from armature.server.tools import NONE, Call, ToolError, marks, registry
 from armature.server.tools import github as github_tools
 from armature.server.tools import jira as jira_tools
 from armature.server.vendors import VendorError
 from armature.server.vendors import github as github_vendor
+from armature.server.writer import step_key
 
 log = logging.getLogger(__name__)
 
@@ -415,12 +417,13 @@ def _checked(tool: str, params: Any) -> dict[str, Any]:
 
 def call_tool(engine: Engine, keyring: Keyring, *, public_url: str, token: Any, tool: str, params: Any,
               now: datetime, ip: str | None, transport: httpx.BaseTransport | None = None,
-              packs_dir: str | None = None, hub: Any = None) -> dict[str, Any]:
+              packs_dir: str | None = None, hub: Any = None, parent_step: Any = None) -> dict[str, Any]:
     """Run one built-in tool for the step the grant names. In a dry run, a tool that only reads runs, and any other
     is recorded and calls no vendor. A stub-mode test run records every tool.
 
     The live ``hub`` hears of a run whose risk or outcome a tool changed, and takes the findings review.decisions
-    records as the step's own events. Without one, the findings are stored directly.
+    records as the step's own events. Without one, the findings are stored directly. ``parent_step`` names the step
+    that called the grant's workflow, so findings are filed under the full step key.
     """
     grant = _grant(keyring, token, now)
     if tool not in grant.tools:
@@ -484,10 +487,16 @@ def call_tool(engine: Engine, keyring: Keyring, *, public_url: str, token: Any, 
             marks.opened(conn, grant.run_id, result)
         _write(conn, grant, job, tool, "live", outcome, target, detail, now, ip)
     if tool == "review.decisions":
-        if hub is not None:
-            hub.server_findings(grant.run_id, grant.step, result["findings"])
+        parent = parent_step if isinstance(parent_step, str) and STEP.fullmatch(parent_step) else None
+        if not result["findings"]:
+            # The lead dropped everything, so each candidate's match is none.
+            with engine.begin() as conn:
+                candidates.rematch(conn, grant.run_id)
+        elif hub is not None:
+            hub.server_findings(grant.run_id, grant.step, result["findings"], parent)
         else:
-            ingest.store_findings(engine, keyring, grant.run_id, grant.step, result["findings"], now)
+            ingest.store_findings(engine, keyring, grant.run_id, step_key(grant.step, parent), result["findings"],
+                                  now)
         result = {"recorded": result["recorded"]}
     if hub is not None and tool in RUN_TOOLS:
         hub.run_changed(grant.run_id)

@@ -1,5 +1,5 @@
-"""`armature server` commands: init, migrate, create-admin, run, export, pack, runs, backfill-locations, and
-import-ops."""
+"""`armature server` commands: init, migrate, create-admin, run, export, pack, runs, backfill-locations,
+backfill-candidates, label-findings, and import-ops."""
 from __future__ import annotations
 
 import getpass
@@ -305,6 +305,70 @@ def backfill_locations_cmd(config: Path | None = ConfigOption):
     total = sum(counts.values())
     detail = ", ".join(f"{n} {kind}" for kind, n in sorted(counts.items()))
     typer.echo(f"Located {total} run{'' if total == 1 else 's'}{f' ({detail})' if detail else ''}.")
+
+
+@server_app.command("backfill-candidates")
+def backfill_candidates_cmd(config: Path | None = ConfigOption):
+    """Store every finding specialists raised in ended runs, from their step outputs, and match each to the lead's
+    decision. Safe to rerun."""
+    from armature.server.db import make_engine
+    from armature.server.insights.candidates import backfill
+
+    cfg = _load(config)
+    engine = make_engine(cfg.database_url)
+    try:
+        counts = backfill(engine)
+    finally:
+        engine.dispose()
+    typer.echo(f"Stored {counts['candidates']} candidates from {counts['steps']} specialist steps, and matched "
+               f"{counts['runs']} runs: {counts['key']} by key, {counts['heuristic']} by path and claim, "
+               f"{counts['none']} unmatched. Skipped {counts['truncated']} truncated step outputs.")
+
+
+@server_app.command("label-findings")
+def label_findings_cmd(
+    team: str = typer.Option(..., "--team", help="The team, by slug or name"),
+    limit: int | None = typer.Option(None, "--limit", min=1, help="Label at most this many"),
+    alias: str | None = typer.Option(None, "--alias", help="The model alias to label with (default: the "
+                                                           "insights.label_model setting, else a small model)"),
+    config: Path | None = ConfigOption,
+):
+    """Label the team's unlabeled finding candidates and findings with the current categories. Safe to rerun."""
+    from sqlalchemy import or_, select
+
+    from armature.server.db import make_engine
+    from armature.server.db.schema import teams
+    from armature.server.insights import labeling, taxonomy
+    from armature.server.llm import LLMError
+
+    cfg = _load(config)
+    keyring = _keyring(cfg)
+    engine = make_engine(cfg.database_url)
+    try:
+        with engine.connect() as conn:
+            found = conn.execute(select(teams.c.id).where(or_(teams.c.slug == team, teams.c.name == team))).all()
+            if not found:
+                _fail(f"No team has the slug or name {team}.")
+            if len(found) > 1:
+                # Slugs and names are each unique, so two rows mean one team's slug is another team's name.
+                _fail(f"{team} is the slug of one team and the name of another, so it could mean either. Rename one "
+                      f"of them first.")
+            team_id = found[0].id
+            if alias is None:
+                try:
+                    alias, why = labeling.default_alias(conn, team_id)
+                except LLMError as exc:
+                    _fail(exc.message)
+                typer.echo(f"Labeling with {alias}, because {why}.")
+        try:
+            totals = labeling.label(engine, keyring, team_id, alias, limit=limit)
+        except LLMError as exc:
+            _fail(f"Labeling stopped: {exc.message}")
+    finally:
+        engine.dispose()
+    typer.echo(f"Labeled {totals.labeled} with taxonomy {taxonomy.VERSION} in {totals.calls} calls, "
+               f"{totals.input_tokens} input and {totals.output_tokens} output tokens, "
+               f"{totals.cost_usd:.4f} USD.")
 
 
 @pack_app.command("install")

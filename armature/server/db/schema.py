@@ -15,6 +15,7 @@ from sqlalchemy import (
     CheckConstraint,
     Column,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -665,6 +666,101 @@ llm_calls = Table(
     Column("cached", Boolean, nullable=False, default=False, server_default=false()),
     _ts("created_at"),
     UniqueConstraint("run_id", "seq"),
+)
+
+# Every finding a specialist raised, before the lead decides. Never read as a decision, so never in findings.
+finding_candidates = Table(
+    "finding_candidates", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("project_id", String(36), ForeignKey("projects.id")),
+    Column("run_id", String(36), ForeignKey("runs.id"), nullable=False),
+    Column("step_key", String(191), nullable=False),
+    Column("specialist", String(64), nullable=False),
+    Column("ordinal", Integer, nullable=False),
+    Column("finding_key", String(64)),
+    Column("path", Text),
+    Column("line", Integer),
+    Column("severity", String(16)),
+    Column("blocking", Boolean),
+    Column("claim", Text),
+    Column("body", Text),
+    Column("suggestion", Text),
+    Column("arm_id", String(36)),
+    _ts("created_at"),
+    UniqueConstraint("run_id", "step_key", "ordinal"),
+    Index(None, "team_id", "created_at"),
+    Index(None, "project_id", "finding_key"),
+)
+
+# The lead's decisions a candidate became, by matcher version. A candidate no decision took has one row with no
+# finding_id, at match_ordinal 0.
+candidate_matches = Table(
+    "candidate_matches", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("candidate_id", String(36), ForeignKey("finding_candidates.id"), nullable=False),
+    Column("finding_id", String(36), ForeignKey("findings.id")),
+    Column("match_ordinal", Integer, nullable=False),
+    Column("method", String(16), nullable=False),
+    Column("score", Float),
+    Column("matcher_version", String(64), nullable=False),
+    _ts("created_at"),
+    UniqueConstraint("candidate_id", "matcher_version", "match_ordinal"),
+    Index(None, "finding_id"),
+)
+
+taxonomies = Table(
+    "taxonomies", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("version", String(64), nullable=False),
+    Column("definition", JSON, nullable=False),
+    _ts("created_at"),
+    UniqueConstraint("team_id", "version"),
+)
+
+# A subject's category under one taxonomy version. subject_id points at a row of the table subject_kind names, with
+# no foreign key, so every read joins back to that row's team.
+labels = Table(
+    "labels", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("subject_kind", String(16), nullable=False),
+    Column("subject_id", String(64), nullable=False),
+    Column("taxonomy_version", String(64), nullable=False),
+    Column("label", String(191), nullable=False),
+    Column("confidence", Float),
+    Column("labeler", String(191), nullable=False),
+    _ts("created_at"),
+    UniqueConstraint("team_id", "subject_kind", "subject_id", "taxonomy_version"),
+    Index(None, "team_id", "taxonomy_version", "label"),
+)
+
+clusters = Table(
+    "clusters", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("taxonomy_version", String(64), nullable=False),
+    Column("label", String(191), nullable=False),
+    Column("scope", JSON),
+    Column("size", Integer, nullable=False, default=0, server_default="0"),
+    _ts("first_seen", nullable=True),
+    _ts("last_seen", nullable=True),
+    Column("summary", Text),
+    _ts("created_at"),
+    Index(None, "team_id", "taxonomy_version", "label"),
+)
+
+cluster_members = Table(
+    "cluster_members", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("cluster_id", String(36), ForeignKey("clusters.id"), nullable=False),
+    Column("subject_kind", String(16), nullable=False),
+    Column("subject_id", String(64), nullable=False),
+    _ts("created_at"),
+    UniqueConstraint("cluster_id", "subject_kind", "subject_id"),
 )
 
 runner_keys = Table(
