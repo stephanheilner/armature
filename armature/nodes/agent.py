@@ -673,6 +673,7 @@ class AgentNode:
         self._cost_fields: dict[str, Any] = {}
         self.session_id: str | None = None
         self._base: str | None = None
+        self._start: str | None = None
         self._repo_skills: dict[str, dict[str, tuple[bytes, bool]]] = {}
         self._refused: list[str] = []
         self._over_cap = False
@@ -775,6 +776,8 @@ class AgentNode:
                                               cwd=worktree)
             if agent.access == "write" and worktree is not None:
                 output["worktree"] = str(worktree)
+                # The commit the session started from, so a later step can take the change as a patch against it.
+                output["base"] = self._start
             return output
         finally:
             await asyncio.to_thread(_remove_session, session,
@@ -847,7 +850,7 @@ class AgentNode:
         else:
             ref = context.get("ref")
         src, commit = await checkout(repo, ref or None, self._root, env)
-        self._base = trusted_base(src)
+        self._base, self._start = trusted_base(src), commit
         option = self._agent.repo_skills
         if option is None:
             option = not self._agent.skills

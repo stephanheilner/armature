@@ -554,7 +554,8 @@ def test_input_validation(lead, world):
     assert _get(lead, world, "/findings", category="nope").status_code == 400
     assert _get(lead, world, "/findings", person=new_id()).status_code == 404
     assert _get(lead, world, "/fixes", status="lost").status_code == 400
-    assert _get(lead, world, "/fixes", status="waiting").json() == {"waiting": [], "in_progress": [], "done": []}
+    assert _get(lead, world, "/fixes", status="waiting").json() == {"waiting": [], "in_progress": [], "done": [],
+                                                                    "declined": []}
     assert _get(lead, world, "/models", days="90").status_code == 200
 
 
@@ -914,10 +915,6 @@ def test_bugs_traced_and_the_review_hour_cap(sqlite_engine, world):
     # The revert at 1.0 and the fixes at 0.6 and at 0.59 confirmed. Not the one at 0.59 alone.
     assert metrics.person_measures(team, W30, world.alice.id, set())["quality"]["bugs_traced"] == 3
     assert metrics.person_measures(team, W30, world.carol.id, set())["review"]["review_hours"] == 3.0
-
-
-def test_fixes_are_empty_until_phase_five():
-    assert metrics.fixes_view() == {"waiting": [], "in_progress": [], "done": []}
 
 
 def test_identical_requests_share_one_answer_until_people_change(lead, world, monkeypatch):

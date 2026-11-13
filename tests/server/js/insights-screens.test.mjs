@@ -273,3 +273,65 @@ test('the add comparison form shows the current setting, leaves it out, and star
   await start.listeners.click();
   assert.deepEqual(posted[0][1], { specialist: 'concurrency', variable: 'model', variant: 'claude-sonnet-4-6' });
 });
+
+const fixesScreen = await import(new URL('views/insights/fixes.js', STATIC));
+const WAITING = {
+  id: 'f1', title: 'Fix: Concurrency in app/src', state: 'waiting', kind: 'check', gate_id: 'g1', nonce: 'n1', may_decide: true,
+  pattern: { label: 'concurrency', repo: 'acme/android-tree', repo_id: 'r1', area: 'app/src', flags: 23, days: 28 },
+  diff: { files: 2, additions: 3, deletions: 1, more: true, lines: [['file', 'detekt.yml'], ['add', 'rule: on'], ['del', 'rule: off']] },
+  has_patch: true, expires_at: '2026-11-20T12:00:00Z',
+};
+
+test('a waiting fix says what it fixes, how, and its first changed lines, and approves in place', async () => {
+  const posted = [];
+  let fail = null;
+  const ctx = { ...context(), post: async (path, body) => { posted.push([path, body]); if (fail) throw fail; return {}; } };
+  const [item] = fixesScreen.fixList([WAITING], 'waiting', ctx).children;
+  assert.ok(words(item).includes('Concurrency in android-tree app/src, flagged 23 times in 4 weeks.'));
+  assert.ok(words(item).includes('A new automated check, so the problem is caught before review.'));
+  assert.ok(words(item).includes('2 files changed, 3 additions, 1 deletion'));
+  const code = tagged(item, 'pre')[0];
+  assert.deepEqual(code.children.map(words), ['detekt.yml', '+rule: on', '-rule: off']);
+  // It scrolls sideways, so a keyboard reaches it and a screen reader names it.
+  assert.deepEqual([code.attributes.tabindex, code.attributes.role, code.attributes['aria-label']], ['0', 'region', 'The first changed lines']);
+  assert.ok(tagged(item, 'a').some((a) => a.attributes.href === '/api/teams/t1/insights/fixes/f1/patch' && words(a) === 'See the whole change'));
+  assert.ok(words(item).includes('Waits for a decision until November 20'));
+  assert.deepEqual(buttonsOf(item).map(words), ['Approve fix', 'Decline', 'Decline fix', 'Cancel']);
+  fail = Object.assign(new Error('Forbidden'), { status: 403, payload: { error: 'step_up_required' } });
+  await buttonsOf(item)[0].listeners.click();
+  assert.ok(words(item).includes('Sign in again to approve.'));
+  fail = null;
+  await buttonsOf(item)[0].listeners.click();
+  assert.deepEqual(posted.at(-1), ['/api/gates/g1/approve', { nonce: 'n1' }]);
+  assert.ok(words(item).includes('Approved. Armature pushes it and opens a draft pull request in android-tree.'));
+  assert.ok(!words(item).includes('Waits for a decision'));
+  assert.deepEqual(buttonsOf(item), []);
+});
+
+test('declining a fix asks for an optional one-line reason and sends it as the gate note', async () => {
+  const posted = [];
+  const ctx = { ...context(), post: async (path, body) => { posted.push([path, body]); return {}; } };
+  const [item] = fixesScreen.fixList([WAITING], 'waiting', ctx).children;
+  const [, decline, confirm] = buttonsOf(item);
+  decline.listeners.click();
+  tagged(item, 'input')[0].value = '  Not this sprint.  ';
+  await confirm.listeners.click();
+  assert.deepEqual(posted, [['/api/gates/g1/reject', { nonce: 'n1', note: 'Not this sprint.' }]]);
+  assert.ok(words(item).includes('Declined. Nothing reaches android-tree.'));
+  assert.ok(!words(item).includes('Waits for a decision'));
+  const [viewer] = fixesScreen.fixList([{ ...WAITING, nonce: undefined, may_decide: false }], 'waiting', ctx).children;
+  assert.deepEqual(buttonsOf(viewer), []);
+  assert.ok(words(viewer).includes('A team lead approves this fix.'));
+});
+
+test('in progress, done, and declined fixes say where each stands', () => {
+  assert.equal(fixesScreen.doneWords({ state: 'merged', merged_at: '2026-10-11T00:00:00Z', flags_before: 23, flags_after: 4 }),
+    'Merged October 11. Flagged 23 times in the 30 days before, 4 since.');
+  assert.equal(fixesScreen.doneWords({ state: 'closed' }), 'Closed without merging.');
+  assert.equal(fixesScreen.declinedWords({ state: 'declined', decided_by: 'mei', decided_at: '2026-11-02T00:00:00Z', decline_reason: 'Not now.' }),
+    'Declined by mei on November 2. “Not now.”');
+  assert.equal(fixesScreen.declinedWords({ state: 'expired', decided_at: '2026-11-02T00:00:00Z' }), 'Nobody decided by November 2, so it was dropped.');
+  assert.equal(fixesScreen.progressWords({ state: 'approved' }), 'Approved. Armature is pushing it and opening the draft pull request.');
+  const [opened] = fixesScreen.fixList([{ ...WAITING, state: 'opened', pr: { number: 958, url: 'https://github.com/acme/x/pull/958' }, updated_at: new Date().toISOString() }], 'in_progress', context()).children;
+  assert.ok(words(opened).includes('Draft pull request #958 · Open as a draft, opened today.'));
+});

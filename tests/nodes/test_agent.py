@@ -449,6 +449,8 @@ async def test_write_session_keeps_its_worktree(stub, tmp_path, remote, agent_us
     assert call["writable"] is True and call["cwd_mode"] & 0o070 == 0o070
     assert result["worktree"] == call["cwd"]
     assert (Path(result["worktree"]) / "a.txt").read_text() == "two\n"
+    # Nothing was committed, so the session's head is the commit it started from.
+    assert result["base"] == result["commit"] and len(result["base"]) == 40
     assert call["claude_dir"] == ["notes.md"]
     assert call["env"]["BASH_DEFAULT_TIMEOUT_MS"] == "1800000"
     argv = call["argv"]

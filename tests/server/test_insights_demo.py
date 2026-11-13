@@ -10,8 +10,12 @@ from typer.testing import CliRunner
 from armature.cli import app
 from armature.server.db import make_engine, migrate, new_id
 from armature.server.db.schema import (
+    FIX_STATES,
     audit,
+    fix_proposals,
+    gates,
     gh_repos,
+    jobs,
     people,
     runs,
     settings,
@@ -21,7 +25,7 @@ from armature.server.insights import demo, metrics
 from tests.server.live_support import add_team
 
 NOW = datetime(2026, 11, 13, 12, 0, tzinfo=UTC)
-TABLES = (teams, settings, *demo.INSERT_ORDER)
+TABLES = (teams, settings, *demo.INSERT_ORDER, fix_proposals, gates, jobs)
 KINDS = {"dropped_flag_bug", "specialist_dropped_bugs", "rounds_rising", "conflict_file", "waiting_on_review"}
 
 
@@ -57,6 +61,8 @@ def test_seeding_fills_every_insights_screen(sqlite_engine):
         models = metrics.models_view(conn, team, metrics.window(NOW, 30))
         by_repo = {name: metrics.repo_view(conn, team, NOW, 30, repo_id) for name, repo_id in repos.items()}
         person = metrics.person_view(conn, team, NOW, 30, people_page["rows"][0]["id"])
+        fixes = metrics.fixes_view(conn, team, NOW)
+        open_gates = conn.execute(select(gates.c.id).where(gates.c.team_id == team, gates.c.state == "open")).all()
     assert {i["kind"] for i in attention} == KINDS
     item = {i["kind"]: i for i in attention}
     assert item["rounds_rising"]["repo"] == demo.ANDROID
@@ -75,6 +81,10 @@ def test_seeding_fills_every_insights_screen(sqlite_engine):
         assert view["stages"]["pr"] is not None and view["hotspots"] and view["push_kinds"]
         assert all(t["value"] is not None for t in view["tiles"] if t["id"] != "conflict_hours")
     assert person["merged_prs"] and person["reviews"]
+    assert {i["state"] for listed in fixes.values() for i in listed} == set(FIX_STATES)
+    assert len(fixes["waiting"]) == len(open_gates) == 2 and all(i["diff"]["lines"] for i in fixes["waiting"])
+    [merged] = [i for i in fixes["done"] if i["state"] == "merged"]
+    assert merged["flags_before"] is not None and merged["flags_after"] is not None
 
 
 def test_seeding_again_replaces_the_demo_history(sqlite_engine):

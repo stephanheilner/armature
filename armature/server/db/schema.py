@@ -88,6 +88,9 @@ EVAL_ARM_STATUSES = ("queued", "running", "done", "failed", "skipped")
 EVAL_MATCH_METHODS = ("key", "heuristic", "none")
 EVAL_SCORE_LABELS = ("primary", *EVAL_ARM_LABELS)
 EVAL_RECOMMENDATION_STATES = ("waiting", "approved", "dismissed", "applied")
+FIX_STATES = ("queued", "drafting", "waiting", "approved", "declined", "expired", "opened", "merged", "closed",
+              "failed")
+FIX_KINDS = ("check", "sweep", "guidance", "author_note")
 
 INSTANCE_SCOPE = "*"
 
@@ -1146,6 +1149,51 @@ eval_recommendations = Table(
     _ts("created_at"),
     Index(None, "team_id", "state"),
     CheckConstraint(_in("state", EVAL_RECOMMENDATION_STATES), name="state"),
+)
+
+# A fix Armature proposes for a recurring pattern. cluster_key names the pattern, since cluster rows are rebuilt
+# weekly. No foreign key to gh_repos, runs, or gates, so removing a repository or pruning a run keeps the record.
+fix_proposals = Table(
+    "fix_proposals", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("repo_row_id", String(36)),
+    Column("project_id", String(36), ForeignKey("projects.id")),
+    Column("cluster_key", String(191), nullable=False),
+    # The kind of fix the run made, unknown until it makes one.
+    Column("kind", String(16)),
+    Column("title", Text, nullable=False),
+    Column("rationale", Text),
+    Column("evidence", JSON),
+    Column("state", String(16), nullable=False, default="queued"),
+    Column("run_id", String(36)),
+    Column("gate_id", String(36)),
+    # The self-heal job the weekly slot queued for it, which alone binds its run.
+    Column("job_id", String(36)),
+    Column("branch", String(255)),
+    Column("base", String(255)),
+    # The fix as a patch against base_sha. Nothing reaches GitHub until a team lead approves it.
+    Column("base_sha", String(40)),
+    Column("patch", LongText),
+    Column("diff_preview", JSON),
+    Column("risk", String(16)),
+    Column("pr_number", Integer),
+    Column("pr_url", Text),
+    Column("decided_by", String(36)),
+    _ts("decided_at", nullable=True),
+    Column("decline_reason", Text),
+    _ts("merged_at", nullable=True),
+    Column("flags_before", Integer),
+    Column("cost_usd", Numeric(14, 6)),
+    Column("failure_reason", Text),
+    _ts("created_at"),
+    _ts("updated_at"),
+    Index(None, "team_id", "state"),
+    Index(None, "team_id", "cluster_key"),
+    Index(None, "run_id"),
+    Index(None, "job_id"),
+    CheckConstraint(_in("state", FIX_STATES), name="state"),
+    CheckConstraint(_in("kind", FIX_KINDS), name="kind"),
 )
 
 runner_keys = Table(

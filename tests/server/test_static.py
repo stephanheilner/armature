@@ -168,6 +168,7 @@ CONTRACT = [
     "GET /api/teams/{id}/insights/findings",
     "GET /api/teams/{id}/insights/models",
     "GET /api/teams/{id}/insights/fixes",
+    "GET /api/teams/{id}/insights/fixes/{id}/patch",
     "GET /api/teams/{id}/insights/prs/{pid}",
     "GET /api/teams/{id}/insights/repos/{rid}/prs/{number}",
     "GET /api/teams/{id}/insights/people/by-login/{login}",

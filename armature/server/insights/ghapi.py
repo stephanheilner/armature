@@ -92,7 +92,7 @@ def call_for(conn: Connection, keyring: Keyring, repo: Any, now: datetime,
     except (SealError, ValueError) as exc:
         raise GitHubError(f"The credentials of connection {row.name} can't be opened.") from exc
     installation = conn.execute(select(github_installations.c.installation_id).where(
-        github_installations.c.connection_id == row.id, github_installations.c.owner == owner)).scalar()
+        github_installations.c.connection_id == row.id, github_installations.c.owner == owner.lower())).scalar()
     return Call(run_id="", step_id="", connection=row, creds=creds, now=now, installation_id=installation,
                 project_id=repo.project_id, transport=transport, team_id=repo.team_id)
 

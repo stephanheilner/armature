@@ -24,6 +24,7 @@ from armature.server.db.schema import (
     eval_judgments,
     finding_candidates,
     findings,
+    fix_proposals,
     gh_check_runs,
     gh_conflict_samples,
     gh_pr_links,
@@ -40,8 +41,9 @@ from armature.server.db.schema import (
     projects,
     runs,
     tool_calls,
+    users,
 )
-from armature.server.insights import arms, scoring, taxonomy
+from armature.server.insights import arms, fixes, scoring, taxonomy
 from armature.server.insights import candidates as matcher
 from armature.server.insights.attribution import ARMATURE
 from armature.server.insights.labeling import COMMENT_VERSION
@@ -989,9 +991,51 @@ def models_view(conn: Connection, team_id: str, w: Window, specialist: str | Non
             "recommendations": scoring.recommendations(conn, team_id, specialist)}
 
 
-def fixes_view() -> dict[str, Any]:
-    """Proposed fixes arrive in phase 5."""
-    return {"waiting": [], "in_progress": [], "done": []}
+FIX_LISTS = {"waiting": ("waiting",), "in_progress": ("queued", "drafting", "approved", "opened"),
+             "done": ("merged", "closed"), "declined": ("declined", "expired", "failed")}
+FIX_LIST_MAX = 50
+
+
+def _fix_item(row: Any, spent: dict[str, float], names: dict[str, str], conn: Connection, team_id: str,
+              now: datetime) -> dict[str, Any]:
+    evidence = row.evidence or {}
+    cost = row.cost_usd if row.cost_usd is not None else spent.get(row.run_id)
+    after = fixes.flags(conn, team_id, evidence, row.merged_at, now) if row.state == "merged" and row.merged_at \
+        else None
+    return {"id": row.id, "title": row.title, "state": row.state, "kind": row.kind,
+            "kind_words": fixes.KIND_WORDS.get(row.kind) if row.kind else None,
+            "pattern": {"label": evidence.get("label"), "repo": evidence.get("repo"), "repo_id": row.repo_row_id,
+                        "area": evidence.get("area"), "flags": evidence.get("flags"), "days": evidence.get("days")},
+            "rationale": row.rationale, "diff": row.diff_preview, "has_patch": bool(row.has_patch), "risk": row.risk,
+            "gate_id": row.gate_id, "pr": {"number": row.pr_number, "url": row.pr_url} if row.pr_number else None,
+            "created_at": row.created_at, "updated_at": row.updated_at, "decided_at": row.decided_at,
+            "decided_by": names.get(row.decided_by), "decline_reason": row.decline_reason,
+            "failure_reason": row.failure_reason, "merged_at": row.merged_at, "flags_before": row.flags_before,
+            "flags_after": after, "cost_usd": _r(float(cost), 4) if cost is not None else None}
+
+
+def fixes_view(conn: Connection, team_id: str, now: datetime) -> dict[str, Any]:
+    """The team's fix proposals by status: waiting oldest first, since the oldest expires first, the rest newest
+    first, each list capped."""
+    fp = fix_proposals.c
+    # The patch itself stays behind its own route.
+    shown = [c for c in fix_proposals.c if c.name != "patch"] + [fp.patch.is_not(None).label("has_patch")]
+    found: dict[str, list[Any]] = {}
+    for status, states in FIX_LISTS.items():
+        order = (fp.created_at, fp.id) if status == "waiting" else (fp.updated_at.desc(), fp.id)
+        found[status] = conn.execute(select(*shown).where(fp.team_id == team_id, fp.state.in_(states))
+                                     .order_by(*order).limit(FIX_LIST_MAX)).all()
+    rows = [r for listed in found.values() for r in listed]
+    run_ids = {r.run_id for r in rows if r.run_id and r.cost_usd is None}
+    spent = {r.run_id: float(r.cost or 0) for r in conn.execute(
+        select(llm_calls.c.run_id, func.sum(llm_calls.c.cost_usd).label("cost")).where(
+            llm_calls.c.team_id == team_id, llm_calls.c.cached.is_(False), llm_calls.c.run_id.in_(run_ids))
+        .group_by(llm_calls.c.run_id))} if run_ids else {}
+    deciders = {r.decided_by for r in rows if r.decided_by}
+    names = {u.id: u.username for u in conn.execute(select(users.c.id, users.c.username)
+                                                   .where(users.c.id.in_(deciders)))} if deciders else {}
+    return {status: [_fix_item(r, spent, names, conn, team_id, now) for r in listed]
+            for status, listed in found.items()}
 
 
 # Needs attention

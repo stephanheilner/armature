@@ -261,7 +261,13 @@ test('repo, findings, models, fixes, and pull request answers', () => {
   assert.equal(words.modelsAnswer({ scope, spend_usd: { value: 100, previous: 80 }, cost_per_reviewed_pr_usd: { value: 0.5 }, comparisons: [] }),
     'Reviews cost $100.00, up 25% on the 30 days before. That is $0.50 per reviewed pull request. No comparison runs have finished yet, so there is no recommendation.');
   assert.equal(words.fixesAnswer({ waiting: [] }), 'Nothing is waiting for you.');
-  assert.equal(words.fixesAnswer({ waiting: [{}, {}] }), '2 fixes are waiting for your approval.');
+  assert.equal(words.fixesAnswer({ waiting: [{}, {}] }), '2 fixes are waiting for a team lead.');
+  assert.equal(words.fixesAnswer({ waiting: [{ may_decide: true }, {}] }), '2 fixes are waiting for your approval.');
+  const android = (label) => ({ may_decide: true, pattern: { label, repo: 'acme/android-tree' } });
+  assert.equal(words.fixesAnswer({ waiting: [android('concurrency'), android('concurrency')] }),
+    '2 fixes are waiting for your approval. Both target concurrency in android-tree.');
+  assert.equal(words.fixesAnswer({ waiting: [android('performance')] }), 'One fix is waiting for your approval. It targets performance in android-tree.');
+  assert.equal(words.fixesAnswer({ waiting: [android('concurrency'), android('performance')] }), '2 fixes are waiting for your approval.');
 
   const pr = { pr: { title: 'Faster person search', author: 'Omar Haddad', merged_at: '2026-10-30T12:00:00Z', rounds: 1 }, rounds: [{ flags: [{ status: 'dropped' }, { status: 'kept' }] }], links: [{ direction: 'fixed_by', kind: 'revert', pr: { number: 4130 } }] };
   assert.equal(words.prAnswer(pr), 'Faster person search, by Omar Haddad. Merged October 30 after 1 review round, with 2 flags (1 kept, 1 dropped). It was later reverted by #4130.');

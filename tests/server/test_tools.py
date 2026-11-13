@@ -300,7 +300,8 @@ def test_every_tool_is_classified_and_only_reads_run_in_a_dry_run():
     from armature.server.tools import registry
     reads = {name for name, spec in registry().items() if spec.reads}
     assert reads == {"github.permission", "github.pr-diff", "jira.get-issue", "review.risk", "review.marked",
-                     "review.pushable", "review.context", "review.record-risk", "review.is-marked"}
+                     "review.pushable", "review.context", "review.record-risk", "review.is-marked",
+                     "insights.fix-context", "insights.fix-risk"}
 
 
 # Jira and Linear.
@@ -1106,11 +1107,13 @@ def test_every_tool_is_classified_for_a_comparison_run():
     from armature.server.tools import registry
     answered = {name for _, name, _ in ARM_ANSWERED}
     pinned = {"review.decisions", "review.marked", "review.risk", "review.record-risk", "review.pushable",
-              "review.is-marked"}
+              "review.is-marked", "insights.fix-risk"}
     assert set(broker.ARM_READS) == {"github.permission", "github.pr-diff", "jira.get-issue", "review.context"}
     assert set(broker.ARM_READS) <= {name for name, spec in registry().items() if spec.reads}
     unlisted = set(registry()) - set(broker.ARM_READS) - pinned - answered
-    assert unlisted == {"github.checkout", "slack.update", "linear.transition"}
+    # Self-heal's tools never run in a review. A comparison run gets the server's dry answer for them.
+    assert unlisted == {"github.checkout", "slack.update", "linear.transition", "github.delete-branch",
+                        "insights.fix-context", "insights.fix-patch", "insights.fix-apply"}
 
 
 def test_the_tools_the_answer_list_leaves_out_answer_dry_too(app, sqlite_engine, keyring, clock, world, vendor):

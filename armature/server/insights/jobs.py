@@ -1,5 +1,5 @@
-"""The daily labeling of findings, review comments, and change types, the weekly clustering of findings, and the
-weekly model recommendations, run per team by a daemon like the trigger scheduler.
+"""The daily labeling of findings, review comments, and change types, the weekly clustering of findings, the weekly
+model recommendations, and the weekly fix proposals, run per team by a daemon like the trigger scheduler.
 
 Each team's next run of each job is a settings row. A server claims a due slot by moving its next run forward with a
 compare-and-set on updated_at, so two servers never run one team's job at once. Tests call tick() themselves.
@@ -32,8 +32,10 @@ from armature.server.db.schema import (
 from armature.server.insights import (
     change_types,
     comment_labels,
+    fixes,
     labeling,
     metrics,
+    proposals,
     scoring,
     taxonomy,
 )
@@ -46,7 +48,8 @@ STOP_TIMEOUT_S = 5.0
 LABEL_SLOT = "_insights.jobs.label"
 CLUSTER_SLOT = "_insights.jobs.cluster"
 RECOMMEND_SLOT = "_insights.jobs.recommend"
-SLOTS = (LABEL_SLOT, CLUSTER_SLOT, RECOMMEND_SLOT)
+FIX_SLOT = "_insights.jobs.fixes"
+SLOTS = (LABEL_SLOT, CLUSTER_SLOT, RECOMMEND_SLOT, FIX_SLOT)
 # One slot per experiment, which the comparison runs daemon claims each tick.
 ARM_SLOT_PREFIX = "_insights.arms."
 CAP_SETTING = "insights.label_daily_cap"
@@ -212,7 +215,7 @@ def cluster(engine: Engine, team_id: str, now: datetime) -> dict[str, int]:
 
 
 class Jobs:
-    """Every ``interval`` seconds, runs each team's due labeling, clustering, and recommendation slots in turn."""
+    """Every ``interval`` seconds, runs each team's due labeling, clustering, recommendation, and fix slots in turn."""
 
     def __init__(self, engine: Engine, keyring: Keyring, *, clock: Callable[[], datetime] = utcnow,
                  interval: float = TICK_S, transport: Callable[[], httpx.BaseTransport | None] = lambda: None):
@@ -256,5 +259,10 @@ class Jobs:
                     cluster(self.engine, team_id, now)
                 if claim(self.engine, team_id, RECOMMEND_SLOT, now, next_monday(now)):
                     scoring.recommend(self.engine, team_id, now)
+                if claim(self.engine, team_id, FIX_SLOT, now, next_monday(now)):
+                    proposals.propose(self.engine, team_id, now)
+                with self.engine.begin() as conn:
+                    fixes.reconcile(conn, team_id, now)
+                fixes.sweep(self.engine, self.keyring, team_id, now, self._transport())
             except Exception as exc:
                 log.error("insights jobs for team %s failed: %s", team_id, type(exc).__name__)

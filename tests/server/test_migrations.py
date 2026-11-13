@@ -1108,3 +1108,39 @@ def test_0033_adds_model_eval_and_arm_mode_and_downgrade_drops_them(db_url):
                                                        created_at=utcnow()))
     finally:
         engine.dispose()
+
+
+def test_0034_adds_fix_proposals_and_downgrade_drops_them(db_url):
+    from alembic import command
+
+    from armature.server.db import alembic_config
+    from armature.server.db.schema import fix_proposals
+    migrate(db_url)
+    engine = make_engine(db_url)
+    team_id = new_id()
+    try:
+        insp = inspect(engine)
+        columns = {c["name"]: c for c in insp.get_columns("fix_proposals")}
+        assert not columns["team_id"]["nullable"] and not columns["cluster_key"]["nullable"]
+        assert columns["kind"]["nullable"] and columns["run_id"]["nullable"] and columns["repo_row_id"]["nullable"]
+        assert sorted(i["column_names"] for i in insp.get_indexes("fix_proposals")) == [
+            ["job_id"], ["run_id"], ["team_id", "cluster_key"], ["team_id", "state"]]
+        # No foreign key to clusters, runs, gates, or gh_repos, which are rebuilt, pruned, or removed.
+        assert {fk["referred_table"] for fk in insp.get_foreign_keys("fix_proposals")} == {"teams", "projects"}
+        with engine.begin() as conn:
+            conn.execute(insert(teams).values(id=team_id, name="mobile", created_at=utcnow()))
+            row = {"team_id": team_id, "cluster_key": "v1|concurrency|acme/app|src", "title": "Fix", "state": "queued",
+                   "created_at": utcnow(), "updated_at": utcnow()}
+            conn.execute(insert(fix_proposals).values(id=new_id(), **row))
+            conn.execute(insert(fix_proposals).values(id=new_id(), **{**row, "kind": "check", "state": "merged"}))
+            for bad in ({"state": "rejected"}, {"kind": "lint"}):
+                with pytest.raises(CHECK_FAILED), conn.begin_nested():
+                    conn.execute(insert(fix_proposals).values(id=new_id(), **{**row, **bad}))
+    finally:
+        engine.dispose()
+    command.downgrade(alembic_config(db_url), "0033")
+    engine = make_engine(db_url)
+    try:
+        assert "fix_proposals" not in inspect(engine).get_table_names()
+    finally:
+        engine.dispose()

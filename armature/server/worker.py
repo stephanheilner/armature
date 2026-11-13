@@ -98,6 +98,7 @@ from armature.server.db.schema import (
     workflows,
 )
 from armature.server.ingest import load_summary
+from armature.server.insights import fixes
 from armature.spec.models import AGENT_HARNESSES, remote_capabilities
 
 log = logging.getLogger(__name__)
@@ -678,6 +679,7 @@ def build_bundle(conn: Connection, keyring: Keyring, job: Any, *, now: datetime,
         if job.arm_id is not None:
             conn.execute(update(eval_arms).where(eval_arms.c.id == job.arm_id).values(arm_run_id=run_id,
                                                                                      status="running"))
+        fixes.bind_run(conn, job, run_id, now)
     conn.execute(update(jobs).where(jobs.c.id == job.id).values(
         run_id=run_id, status="running", heartbeat_at=now, lease_expires_at=now + lease))
     return Bundle(job_id=job.id, run_id=run_id, token=token, events=events, workflow_id=workflow.id,

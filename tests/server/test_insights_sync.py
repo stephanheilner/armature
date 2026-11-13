@@ -896,3 +896,38 @@ def test_a_503_retries_and_502s_halve_the_page_each_time(minted, clock):
         firsts.clear()
         gh.graphql("q", {"first": 100})
         assert firsts == [50, 25, 12]
+
+
+def test_a_poll_moves_an_opened_fix_whose_pull_request_merged(sqlite_engine, keyring, clock, vendor, github, tracked,
+                                                              world):
+    from armature.server.db.schema import finding_candidates, fix_proposals, labels, runs
+    from armature.server.insights import fixes, taxonomy
+
+    proposal_id, merged = new_id(), "2026-10-23T09:00:00Z"
+    branch = fixes.branch_of(proposal_id)
+    with sqlite_engine.begin() as conn:
+        conn.execute(insert(fix_proposals).values(
+            id=proposal_id, team_id=world.team, repo_row_id=tracked, cluster_key="v1|testing|acme/app|src",
+            title="Fix: Tests in src", state="opened", branch=branch, base="main", created_at=clock(),
+            updated_at=clock(), evidence={"taxonomy_version": taxonomy.VERSION, "label": "testing", "repo": "acme/app",
+                                          "area": "src"}))
+        for days in (3, 10):
+            run_id, candidate = new_id(), new_id()
+            at = clock() - timedelta(days=days)
+            conn.execute(insert(runs).values(id=run_id, team_id=world.team, status="succeeded", started_at=at,
+                                             subject="acme/app#5"))
+            conn.execute(insert(finding_candidates).values(id=candidate, team_id=world.team, run_id=run_id,
+                                                           step_key="first/testing", specialist="testing", ordinal=0,
+                                                           path="src/a.kt", created_at=at))
+            conn.execute(insert(labels).values(id=new_id(), team_id=world.team, subject_kind="candidate",
+                                               subject_id=candidate, taxonomy_version=taxonomy.VERSION,
+                                               label="testing", labeler="t", created_at=at))
+    node = _node(31, updated="2026-10-23T10:00:00Z", state="MERGED", merged_at=merged)
+    github.prs = [{**node, "headRefName": branch}]
+    _only(sqlite_engine, "poll", clock)
+    with sqlite_engine.begin() as conn:
+        conn.execute(update(gh_sync_state).where(gh_sync_state.c.kind == "poll")
+                     .values(watermark=clock() - timedelta(hours=2)))
+    assert _service(sqlite_engine, keyring, clock, vendor).tick() == ["ok"]
+    [row] = _rows(sqlite_engine, fix_proposals)
+    assert (row.state, row.merged_at.isoformat(), row.flags_before) == ("merged", "2026-10-23T09:00:00+00:00", 2)

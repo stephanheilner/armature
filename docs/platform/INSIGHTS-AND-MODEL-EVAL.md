@@ -264,8 +264,9 @@ and writes a report with these sections:
 
 ### Self-healing
 
-For each cluster you approve in the report, the `self-heal` workflow chooses
-the most permanent fix that works:
+Armature proposes fixes on its own. Each Monday it picks each team's biggest
+recurring patterns and runs the built-in `self-heal` workflow on each one.
+The workflow chooses the most permanent fix that works:
 
 1. A deterministic check, such as a SwiftLint or Detekt rule or a CI check
 2. A one-time sweep that fixes existing instances
@@ -273,15 +274,74 @@ the most permanent fix that works:
    `CLAUDE.md`
 4. Guidance for authors
 
-The existing guards aren't enough on their own, so `self-heal` adds these:
+A team lead approves every fix on the Fixes screen before anything reaches
+the repository. Unreviewed agent commits never reach GitHub, because CI on a
+push could run them with the repository's secrets. The run goes in this order:
 
-- An unconditional human gate before `github.push` and `github.open-pr`,
-  with `review.risk` called before the gate so the ordering check in
-  `may_open` holds
-- A daily cap per repository on `github.open-pr`
-- The cluster ID in the branch name, and no second pull request while one
-  for that cluster is still open
-- Draft pull requests only
+1. `insights.fix-context` gives the agent the pattern's counts and up to ten
+   examples, fenced as data.
+2. The agent commits the fix in its worktree. Nothing is pushed.
+3. `insights.fix-patch`, a step with no agent, takes the commit as a patch
+   against the commit the session started from and stores it, with that
+   base commit and its first 12 changed lines, on the proposal. A patch over
+   200 KB, a binary change, or one that isn't UTF-8 fails the proposal as
+   too large to review. A symlink, a submodule, a `.gitmodules` change, or
+   any mode but a plain file's fails it as changing more than text files.
+   No change fails it as nothing to fix.
+4. A rating agent reads the patch as data, and `insights.fix-risk` records
+   the higher of its level and the server's path floors on the patch's own
+   paths.
+5. An unconditional human gate waits up to 168 hours for a team lead, with
+   step-up on approve. Approving is refused before the gate moves when the
+   repository already reached its daily cap of opened fixes. The gate is
+   skipped when no patch was stored.
+6. On approval, only steps with no agent run: a fresh checkout of the base
+   commit, `insights.fix-apply` applies the stored patch and commits it,
+   `github.push` sends it to `armature/fix-<proposal id>`, and
+   `github.open-pr` opens a draft pull request. A patch that no longer
+   applies fails the proposal and pushes nothing. A branch whose pull
+   request didn't open is deleted by the run, and the insights daemon
+   deletes any the run left behind, for example when it was lost after its
+   push.
+
+Before the pull request exists, the Fixes screen links the stored patch as
+plain text. A decline or an expiry leaves nothing on GitHub.
+
+A pattern qualifies when its cluster has at least `insights.fix_min_flags`
+flags (default 5) over 28 days, in a tracked repository that belongs to a
+project whose providers define the `develop` and `review` aliases, and that
+reaches GitHub through a GitHub App whose installation has contents and pull
+request write. A gh CLI login never qualifies, because its token sits with
+the user an unattended agent session could run beside. A self-heal run also
+needs a runner whose agent sessions run as a separate agent user.
+
+The server enforces these guards, whatever the workflow says:
+
+- `github.push` and `github.open-pr` from a self-heal run need its
+  proposal approved and a team lead's gate approved after the latest
+  rating, at any risk.
+- The broker forces `draft` and pins every push, pull request, and branch
+  delete to the run's own proposal's repository, branch, and base. The
+  agent never chooses them. Any other run is refused a push to, or a pull
+  request from, an `armature/fix-` branch.
+- A proposal binds only the job the weekly slot queued for it.
+- `github.open-pr` from self-heal runs is capped per repository per day by
+  `insights.fix_daily_pr_cap` (default 2), checked at approval and again,
+  under the same lock as pushes, when the pull request opens.
+- One proposal per pattern at a time, keyed on
+  `(taxonomy version, category, repository, area)` because cluster rows are
+  rebuilt weekly, and none within 60 days of the last one.
+- At most `insights.fix_weekly_per_team` proposals a week (default 3), one
+  per repository, and none once the team's self-heal spend this week
+  reaches `insights.fix_weekly_budget_usd` (default 40 USD). A week starts
+  Monday 00:00 UTC.
+- `github.delete-branch` deletes only an `armature/fix-` branch with no
+  open pull request, whose proposal was declined, expired, or failed, or
+  whose own approved run pushed it and couldn't open the pull request.
+- `self-heal` is a read-only built-in, so nobody can edit the gate out.
+
+A merged fix shows how often its pattern was flagged in the 30 days before
+the merge and since.
 
 ## Model evaluation
 
@@ -394,7 +454,7 @@ same rule to the interactive agent team.
 | `pr-insights` | Workflow | Webhook rule on `pull_request` opened, synchronized, or closed |
 | GitHub sync and backfill | Server code | Scheduler loop, per tracked repository |
 | `finding-patterns` | Workflow | Weekly schedule |
-| `self-heal` | Workflow | Started from an approved cluster |
+| `self-heal` | Built-in workflow | Weekly, for each team's biggest patterns |
 | `model-eval` | Server code plus arm mode | Sampled code-review runs |
 | Insights pages | Server UI | Extends the subject and trends pages (`armature/server/static/views/subject.js`, `trends.js`) |
 
@@ -411,7 +471,7 @@ every taxonomy change.
 | 2. GitHub collection | `gh_` tables, collection at ingest, backfill workflow, people and identities, push classification | Data for every pull request, reviewed or not |
 | 3. Reports and pages | `finding-patterns`, the insights pages, and per-person views | The first thing you read every week |
 | 4. Shadow arms | Arm mode, arm environment type, matcher, scorer, and recommendations | Needs phase 0 attribution |
-| 5. Self-healing | `self-heal` with its gate and caps | Needs trusted clusters from phase 3 |
+| 5. Self-healing | `self-heal` with its gate and caps, and the Fixes screen | Needs trusted clusters from phase 3 |
 
 ## Existing bugs found during the design
 
@@ -483,3 +543,10 @@ this design:
     control removes those shared conditions. The per pull request
     difference, against twice its standard error, measures whether a gap is
     larger than the runs' own disagreement.
+11. **Fixes are proposed automatically, and held until approved.** The
+    weekly job proposes fixes without anyone picking a cluster first, within
+    the caps above, because the goal is for Armature to find and fix
+    recurring problems on its own. The fix stays on the server as a patch
+    until a team lead approves it, and only then is it pushed and opened as
+    a draft. Unreviewed agent commits never reach the repository, because
+    CI on a push could run them with secrets.

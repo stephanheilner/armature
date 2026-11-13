@@ -144,7 +144,7 @@ export function comparisonDetail(row, detail) {
 }
 
 // The shell asks for the sign-in again on a step-up. If that couldn't happen, say so plainly.
-const failedWords = (verb, err) => (err?.payload?.error === 'step_up_required' && !/^Cancelled/.test(err?.message || '')
+export const failedWords = (verb, err) => (err?.payload?.error === 'step_up_required' && !/^Cancelled/.test(err?.message || '')
   ? `Sign in again to ${verb}.` : `Couldn’t ${verb} it. ${err?.message || ''}`.trim());
 
 export function recommendationList(items, comparisons, ctx) {

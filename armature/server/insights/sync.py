@@ -50,7 +50,15 @@ from armature.server.db.schema import (
     settings,
     tool_calls,
 )
-from armature.server.insights import attribution, collect, defects, ghapi, pushes, repos
+from armature.server.insights import (
+    attribution,
+    collect,
+    defects,
+    fixes,
+    ghapi,
+    pushes,
+    repos,
+)
 from armature.server.insights import people as people_store
 from armature.server.insights.people import gh_id
 from armature.server.vendors import VendorError
@@ -709,6 +717,9 @@ def _poll(job: _Job) -> dict[str, Any]:
         newest = max([*times, *([newest] if newest else [])], default=None)
         stored = _refresh(job, fresh)
         _link_fixes(job, [s.row_id for s in stored if s.state == "merged"])
+        if any(s.state != "open" for s in stored):
+            with _begin(job.engine) as conn:
+                fixes.track(conn, job.repo.team_id, job.repo.id, job.clock())
         info = _dict(page.get("pageInfo"))
         # Without a watermark this is the first poll, and backfill covers the history before it.
         if watermark is None or len(fresh) < len(nodes) or not info.get("hasNextPage") or not info.get("endCursor"):

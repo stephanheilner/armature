@@ -24,7 +24,7 @@ from typing import Any
 import httpx
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
-from sqlalchemy import Connection, Engine, func, insert, select
+from sqlalchemy import Connection, Engine, func, insert, select, update
 
 from armature.events.sign import sign_engine
 from armature.packs import BUILTIN_DIR, Catalog
@@ -46,6 +46,7 @@ from armature.server.db import new_id
 from armature.server.db.schema import (
     INSTANCE_SCOPE,
     environments,
+    fix_proposals,
     github_installations,
     jobs,
     projects,
@@ -56,7 +57,7 @@ from armature.server.db.schema import (
     workflows,
 )
 from armature.server.db.schema import runners as runner_rows
-from armature.server.insights import arms, attribution, candidates
+from armature.server.insights import arms, attribution, candidates, fixes
 from armature.server.tools import NONE, Call, ToolError, marks, registry
 from armature.server.tools import github as github_tools
 from armature.server.tools import jira as jira_tools
@@ -93,6 +94,10 @@ CAP_KEY = "github.push_daily_cap"
 DEFAULT_PUSH_CAP = 3
 # Pushes to one pull request across all runs in a day, whatever the team's daily cap says.
 PR_PUSH_CAP = 6
+# A self-heal run's calls that must name its own proposal's repository and branch.
+FIX_PINNED = ("github.push", "github.open-pr", "github.delete-branch")
+FIX_PR_CAP_KEY = "insights.fix_daily_pr_cap"
+DEFAULT_FIX_PR_CAP = 2
 
 _minted: dict[str, list[tuple[str, str, httpx.BaseTransport | None]]] = {}
 _minted_lock = threading.Lock()
@@ -252,6 +257,9 @@ def issue_grant(conn: Connection, keyring: Keyring, *, run_token: Any, body: dic
             and not _same_user_runner(conn, job):
         raise BrokerError(403, "A workflow with an agent stage pushes only from a runner whose sessions run as a "
                                "separate agent user, or one started with --same-user.")
+    # A self-heal session works unattended on flagged code, so it never runs as the runner's own user.
+    if body.get("agent_user") is not True and fixes.is_self_heal(conn, job.workflow_id):
+        raise BrokerError(403, "A self-heal run needs a runner whose agent sessions run as a separate agent user.")
     grant = Grant(run_id=run.id, step=step, tools=tuple(tools),
                   expires_at=now + min(timedelta(seconds=timeout) + GRANT_SLACK, GRANT_MAX))
     audit.record(conn, action="tool.grant", actor_id=None, team_id=job.team_id, target_kind="run", target_id=run.id,
@@ -428,6 +436,37 @@ def _admit_push(engine: Engine, grant: Grant, job: Any, result: dict[str, Any], 
     return result
 
 
+def _admit_open(engine: Engine, grant: Grant, job: Any, target: str | None, project_id: str | None, now: datetime,
+                ip: str | None) -> str:
+    """Hold a self-heal pull request's place under the repository's daily cap, as _admit_push does a push's, by
+    recording it approved before it opens. Returns that row's id. 429 when the cap is reached."""
+    row_id = new_id()
+    with github_tools.pr_lock(target or "", "open-pr"), engine.begin() as conn:
+        conn.execute(select(projects.c.id).where(projects.c.id == project_id).with_for_update())
+        cap = setting(conn, FIX_PR_CAP_KEY, job.team_id, project_id)
+        cap = cap if isinstance(cap, int) and not isinstance(cap, bool) and cap >= 0 else DEFAULT_FIX_PR_CAP
+        opened = conn.execute(select(func.count()).select_from(tool_calls).where(
+            tool_calls.c.tool == "github.open-pr", tool_calls.c.mode == "live", tool_calls.c.target == target,
+            tool_calls.c.outcome.in_(("approved", "ok")), tool_calls.c.created_at >= now - timedelta(days=1),
+            tool_calls.c.run_id.in_(select(fix_proposals.c.run_id).where(
+                fix_proposals.c.team_id == job.team_id, fix_proposals.c.run_id.is_not(None))))).scalar_one()
+        if opened >= cap:
+            reason = f"the repository reached its cap of {cap} self-heal pull requests a day"
+            _write(conn, grant, job, "github.open-pr", "live", "refused", target, {"reason": reason}, now, ip)
+        else:
+            conn.execute(insert(tool_calls).values(id=row_id, run_id=grant.run_id, team_id=job.team_id,
+                                                   project_id=job.project_id, step_id=grant.step,
+                                                   tool="github.open-pr", mode="live", outcome="approved",
+                                                   target=target, detail=None, created_at=now))
+            return row_id
+    raise BrokerError(429, f"Not opened: {reason}.")
+
+
+def _settle(engine: Engine, row_id: str, outcome: str, detail: dict[str, Any] | None) -> None:
+    with engine.begin() as conn:
+        conn.execute(update(tool_calls).where(tool_calls.c.id == row_id).values(outcome=outcome, detail=detail))
+
+
 def _redacted(value: Any) -> Any:
     value = ingest.redact(value, ())
     if isinstance(value, str):
@@ -497,31 +536,52 @@ def call_tool(engine: Engine, keyring: Keyring, *, public_url: str, token: Any, 
         # A test run in stub mode replays recorded outputs, so it reads nothing for real either.
         any_dry = _dry(conn, run, job)
         dry = any_dry and (not spec.reads or (run.trigger_ref or {}).get("mode") == "stub")
+        heal = fixes.is_self_heal(conn, job.workflow_id)
+        proposal = fixes.proposal_of(conn, run.id, job.team_id) if heal else None
         if tool in ("github.push", "review.pushable"):
             ctx.policy = _push_policy(conn, job, run, ctx.project_id)
         elif tool == "github.open-pr":
-            ctx.policy = {"head_sha": run.head_sha}
+            # A self-heal fix was rated as a patch, so its pull request opens from the commit its push sent.
+            ctx.policy = {"head_sha": marks._approved_commit(conn, run.id) if heal else run.head_sha}
         elif tool in ("jira.create", "review.context"):
             ctx.policy = {"project": setting(conn, jira_tools.PROJECT_KEY, job.team_id, job.project_id)}
-        held = tool == "github.open-pr" and not marks.may_open(conn, run.id)
+        held = (tool == "github.open-pr" or (heal and tool == "github.push")) \
+            and not marks.may_open(conn, run.id, gated=heal)
         arm_id = _arm(run)
     if arm_id is not None:
         return _arm_call(engine, grant, job, ctx, spec, tool, params, target, arm_id, now, ip)
+    if heal:
+        strayed = fixes.pinned(proposal, tool, params) if tool in FIX_PINNED else None
+    else:
+        strayed = fixes.foreign(tool, params)
+    if strayed:
+        _record(engine, grant, job, tool, "dry" if dry else "live", "refused", target, {"error": strayed}, now, ip)
+        raise BrokerError(403, strayed)
+    if heal and tool == "github.open-pr":
+        params = {**params, "draft": True}
     if held:
-        _record(engine, grant, job, tool, "dry" if dry else "live", "refused", target,
-                {"error": marks.HELD_REASON}, now, ip)
-        raise BrokerError(403, marks.HELD_REASON)
+        reason = marks.FIX_HELD_REASON if heal else marks.HELD_REASON
+        _record(engine, grant, job, tool, "dry" if dry else "live", "refused", target, {"error": reason}, now, ip)
+        raise BrokerError(403, reason)
     if dry:
         shown = _redacted(params)
         _record(engine, grant, job, tool, "dry", "ok", target, {"params": shown}, now, ip)
         return {"dry_run": True, "tool": tool, "params": shown}
+    reserved = _admit_open(engine, grant, job, target, ctx.project_id, now, ip) \
+        if heal and tool == "github.open-pr" else None
     try:
         result = spec.run(ctx, params)
     except ToolError as exc:
-        _record(engine, grant, job, tool, "live", "refused", target, {"error": exc.message}, now, ip)
+        if reserved:
+            _settle(engine, reserved, "refused", {"error": exc.message})
+        else:
+            _record(engine, grant, job, tool, "live", "refused", target, {"error": exc.message}, now, ip)
         raise BrokerError(exc.status, exc.message) from exc
     except VendorError as exc:
-        _record(engine, grant, job, tool, "live", "failed", target, {"error": str(exc)}, now, ip)
+        if reserved:
+            _settle(engine, reserved, "failed", {"error": str(exc)})
+        else:
+            _record(engine, grant, job, tool, "live", "failed", target, {"error": str(exc)}, now, ip)
         raise BrokerError(502, str(exc)) from exc
     if tool == "github.push" and result.get("approved") is True:
         return _admit_push(engine, grant, job, result, target, ctx.policy["daily_cap"], ctx.project_id, now, ip)
@@ -541,7 +601,12 @@ def call_tool(engine: Engine, keyring: Keyring, *, public_url: str, token: Any, 
             marks.reviewed(conn, grant.run_id, detail)
         elif tool == "github.open-pr":
             marks.opened(conn, grant.run_id, result)
-        _write(conn, grant, job, tool, "live", outcome, target, detail, now, ip)
+            if proposal is not None:
+                fixes.opened(conn, proposal.id, result, now)
+        if reserved:
+            conn.execute(update(tool_calls).where(tool_calls.c.id == reserved).values(outcome=outcome, detail=detail))
+        else:
+            _write(conn, grant, job, tool, "live", outcome, target, detail, now, ip)
     if tool in attribution.REVIEW_TOOLS:
         attribution.claim_reviews(engine, job.team_id, target, detail, now)
     if tool == "review.decisions":

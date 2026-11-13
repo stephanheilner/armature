@@ -11,6 +11,7 @@ import itertools
 import random
 import re
 import unicodedata
+import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -18,7 +19,7 @@ from typing import Any
 
 from sqlalchemy import Connection, Engine, Table, delete, insert, or_, select, update
 
-from armature.server import audit
+from armature.server import audit, conversations
 from armature.server.db import new_id
 from armature.server.db.schema import (
     candidate_matches,
@@ -26,6 +27,8 @@ from armature.server.db.schema import (
     clusters,
     finding_candidates,
     findings,
+    fix_proposals,
+    gates,
     gh_check_runs,
     gh_conflict_samples,
     gh_pr_commits,
@@ -37,6 +40,7 @@ from armature.server.db.schema import (
     gh_review_comments,
     gh_reviews,
     gh_sync_state,
+    jobs,
     labels,
     llm_calls,
     people,
@@ -46,7 +50,7 @@ from armature.server.db.schema import (
     teams,
     tool_calls,
 )
-from armature.server.insights import attribution, metrics, pushes, taxonomy
+from armature.server.insights import attribution, fixes, metrics, pushes, taxonomy
 from armature.server.insights.candidates import MATCHER_VERSION
 
 DEMO_SETTING = "insights.demo"
@@ -197,6 +201,58 @@ MODELS = {
     "ui": ("claude-sonnet-4-6", "anthropic", 3.0, 15.0),
     "data": ("claude-sonnet-4-6", "anthropic", 3.0, 15.0),
 }
+# The demo's proposed fixes: category, repository, area, state, kind of fix, days since proposed, and extras.
+FIXES = (
+    ("concurrency", ANDROID, "app/src", "waiting", "check", 2, {"flags": 23}),
+    ("performance", ANDROID, "app/src", "waiting", "sweep", 1, {"flags": 11}),
+    ("crash-safety", IOS, "TreeApp/Features", "drafting", None, 0, {"flags": 8}),
+    ("error-handling", SERVICE, "internal/search", "queued", None, 0, {"flags": 6}),
+    ("security-privacy", SERVICE, "internal/httpx", "opened", "check", 9, {"flags": 7, "pr": 958}),
+    ("performance", SERVICE, "internal/photos", "approved", "sweep", 3, {"flags": 6}),
+    ("simplicity", ANDROID, "app/src", "merged", "check", 27, {"flags": 10, "pr": 3512, "merged_days_ago": 20}),
+    ("correctness", SERVICE, "internal/species", "closed", "sweep", 30, {"flags": 6, "pr": 931}),
+    ("localization", IOS, "TreeApp/Resources", "declined", "guidance", 12,
+     {"flags": 7, "reason": "Strings move to the new catalog next sprint, so this would be redone."}),
+    ("testing", SERVICE, "internal/search", "expired", "author_note", 16, {"flags": 5}),
+    ("ui-layout", ANDROID, "app/src", "failed", None, 5, {"flags": 9}),
+)
+# The run a demo fix in this state has. A fix still moving has a run that hasn't ended, so it isn't failed on read.
+RUN_OF_FIX = {"drafting": "running", "waiting": "waiting", "approved": "running", "failed": "failed"}
+DIFFS = {
+    "check": {"lines": [
+        ["file", "config/detekt/detekt.yml"], ["add", "  MainThreadStateMutation:"], ["add", "    active: true"],
+        ["file", "buildSrc/src/main/kotlin/rules/MainThreadStateMutation.kt"],
+        ["add", "class MainThreadStateMutation(config: Config) : Rule(config) {"],
+        ["add", "    override val issue = Issue(javaClass.simpleName, Severity.Defect,"],
+        ["add", "        \"Shared state is written off the main thread without a lock.\", Debt.TWENTY_MINS)"],
+        ["add", ""], ["add", "    override fun visitCallExpression(expression: KtCallExpression) {"],
+        ["add", "        if (expression.isStateWrite() && !expression.isOnMainThread()) {"],
+        ["add", "            report(CodeSmell(issue, Entity.from(expression), issue.description))"],
+        ["file", "app/build.gradle.kts"], ["del", "    detektPlugins(libs.detekt.formatting)"],
+        ["add", "    detektPlugins(project(\":buildSrc\"))"]]},
+    "sweep": {"lines": [
+        ["file", "app/src/main/java/com/acme/tree/detail/TreeDetailFragment.kt"],
+        ["del", "        val bitmap = BitmapFactory.decodeFile(photo.path)"],
+        ["add", "        val bitmap = withContext(Dispatchers.IO) { decodeScaled(photo.path, binding.photo.width) }"],
+        ["file", "app/src/main/java/com/acme/tree/list/TreeListScreen.kt"],
+        ["del", "    val thumb = remember(tree.photo) { BitmapFactory.decodeFile(tree.photo) }"],
+        ["add", "    val thumb by produceState<Bitmap?>(null, tree.photo) {"],
+        ["add", "        value = withContext(Dispatchers.IO) { decodeScaled(tree.photo, THUMB_PX) }"],
+        ["add", "    }"], ["file", "app/src/main/java/com/acme/tree/camera/Images.kt"],
+        ["add", "fun decodeScaled(path: String, targetPx: Int): Bitmap {"],
+        ["add", "    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }"],
+        ["add", "    BitmapFactory.decodeFile(path, bounds)"]]},
+    "guidance": {"lines": [
+        ["file", "CLAUDE.md"], ["add", "## Strings"], ["add", ""],
+        ["add", "- Every user-facing string lives in Localizable.xcstrings, never in code."],
+        ["add", "- Plurals use the catalog's plural variants, never an appended s."],
+        ["add", "- Review flags any string literal passed to Text or a label."], ["add", ""]]},
+    "author_note": {"lines": [
+        ["file", "CONTRIBUTING.md"], ["add", "### Tests for empty states"], ["add", ""],
+        ["add", "Each handler change adds a test for its empty result, asserting on the response body."],
+        ["add", "A test that asserts only on a mock can't fail, so review flags it."], ["add", ""]]},
+}
+
 # How the lead decided a flag: kept, dropped by the lead, raised and never taken, or fixed in the same run.
 STATUS_WEIGHTS = (("kept", 48), ("drop", 22), ("none", 22), ("fixed", 8))
 
@@ -253,6 +309,21 @@ def _login(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", plain.lower()).strip("-")
 
 
+def _patch_text(diff: dict[str, Any]) -> str:
+    """The demo diff's lines as the git diff a fix run stores."""
+    out = []
+    for kind, text in diff["lines"]:
+        if kind == "file":
+            out += [f"diff --git a/{text} b/{text}", f"--- a/{text}", f"+++ b/{text}", "@@ -1,1 +1,1 @@"]
+        else:
+            out.append(("+" if kind == "add" else "-") + text)
+    return "\n".join(out) + "\n"
+
+
+def _uuid(*parts: Any) -> str:
+    return str(uuid.UUID(hex=_sha(*parts)[:32]))
+
+
 def _sha(*parts: Any) -> str:
     return hashlib.sha1("/".join(map(str, parts)).encode()).hexdigest()
 
@@ -268,8 +339,8 @@ def _name(path: str) -> str:
 class History:
     """One demo team's rows, built in memory from a seeded generator and the clock."""
 
-    def __init__(self, team_id: str, now: datetime, armature_id: str):
-        self.team_id, self.now, self.armature_id = team_id, now, armature_id
+    def __init__(self, team_id: str, now: datetime, armature_id: str, self_heal_id: str | None = None):
+        self.team_id, self.now, self.armature_id, self.self_heal_id = team_id, now, armature_id, self_heal_id
         self.rng = random.Random(SEED)
         self.rows: dict[Table, list[dict[str, Any]]] = defaultdict(list)
         self.gh_ids = itertools.count(880_000_001)
@@ -277,6 +348,13 @@ class History:
         self.devs: list[Dev] = []
         self.by_name: dict[str, Dev] = {}
         self.links: list[tuple[Plan, Plan, str, float, dict[str, Any]]] = []
+        # Inserted one at a time after the bulk tables, since their rows don't all name the same columns.
+        self.fix_rows: list[tuple[Table, dict[str, Any]]] = []
+
+    def _one(self, table: Table, **values: Any) -> str:
+        row_id = values.pop("id", None) or new_id()
+        self.fix_rows.append((table, {"id": row_id, "team_id": self.team_id, **values}))
+        return row_id
 
     def add(self, table: Table, **values: Any) -> str:
         row_id = values.pop("id", None) or new_id()
@@ -298,7 +376,63 @@ class History:
         for fixer, broke, kind, confidence, evidence in self.links:
             self.add(gh_pr_links, from_pr_row_id=fixer.id, to_pr_row_id=broke.id, kind=kind, evidence=evidence,
                      confidence=confidence, detector_version="1", created_at=fixer.created + _h(1))
+        if self.self_heal_id:
+            self._fixes()
         return self.rows
+
+    def _fixes(self) -> None:
+        """One proposed fix in every state. The waiting ones hold an open gate a team lead can decide."""
+        for spec in FIXES:
+            label, repo, area, state, kind, days_ago, extra = spec
+            created = self.now - timedelta(days=days_ago)
+            proposal_id = _uuid("fix", label, repo)
+            branch = fixes.branch_of(proposal_id)
+            paths = [p for p in self.repos[repo].spec.files if p.startswith(area)]
+            examples = [{"claim": CLAIMS[label][n % 2].format(name=_name(path)), "path": path, "line": 40 + 17 * n}
+                        for n, path in enumerate(paths[:6])]
+            values: dict[str, Any] = {
+                "repo_row_id": self.repos[repo].id, "project_id": None,
+                "cluster_key": fixes.cluster_key(taxonomy.VERSION, label, repo, area), "kind": kind,
+                "title": fixes.title_of(label, repo, area), "state": state, "branch": branch, "base": "main",
+                "evidence": {"taxonomy_version": taxonomy.VERSION, "label": label, "repo": repo, "area": area,
+                             "flags": extra.get("flags", 9), "days": 28, "examples": examples},
+                "created_at": created, "updated_at": created + _h(2)}
+            if state not in ("queued",):
+                values["run_id"] = self._one(runs, project_id=None, workflow_name=fixes.SELF_HEAL,
+                                            workflow_id=self.self_heal_id,
+                                            status=RUN_OF_FIX.get(state, "succeeded"),
+                                            trigger_kind="server", actor=DEMO_ACTOR, started_at=created,
+                                            finished_at=None if state in RUN_OF_FIX and state != "failed"
+                                            else created + _h(1),
+                                            cost_usd=extra.get("cost", 2.4), head_sha=_sha("fix", proposal_id))
+                values["cost_usd"] = extra.get("cost", 2.4)
+            if kind and state not in ("queued", "drafting", "failed"):
+                text = _patch_text(DIFFS[kind])
+                values.update(patch=text, base_sha=_sha("base", repo), risk="low",
+                              diff_preview=fixes.preview_of(fixes.patch_files(text)))
+            if state == "waiting":
+                job_id = self._one(jobs, project_id=None, workflow_id=self.self_heal_id, run_id=values["run_id"],
+                                  inputs={"proposal_id": proposal_id}, status="suspended", attempts=1,
+                                  created_at=created, finished_at=created + _h(1),
+                                  concurrency_key=f"{fixes.JOB_KEY}{proposal_id}")
+                values["job_id"] = job_id
+                values["gate_id"] = self._one(
+                    gates, run_id=values["run_id"], job_id=job_id, project_id=None, step_id="approval",
+                    step_key="approval", present=f"Armature proposes a fix for {fixes.pattern_words(label)} in {repo}.",
+                    state="open", min_role="team_lead",
+                    nonce=_sha("gate", proposal_id) + _sha("nonce", proposal_id)[:24],
+                    created_at=created + _h(1), expires_at=created + timedelta(hours=168))
+            if state in ("approved", "declined", "expired", "opened", "merged", "closed"):
+                values["decided_at"] = created + _h(20)
+            if state in ("opened", "merged", "closed"):
+                values.update(pr_number=extra["pr"], pr_url=f"{metrics.GITHUB}/{repo}/pull/{extra['pr']}")
+            if state == "merged":
+                values["merged_at"] = self.now - timedelta(days=extra["merged_days_ago"])
+            if state == "declined":
+                values["decline_reason"] = extra["reason"]
+            if state == "failed":
+                values["failure_reason"] = fixes.NOTHING
+            self._one(fix_proposals, id=proposal_id, **values)
 
     def _people(self) -> None:
         now = self.now
@@ -726,7 +860,8 @@ def _clear(conn: Connection, team_id: str) -> None:
     demo_runs = select(runs.c.id).where(runs.c.team_id == team_id, runs.c.actor == DEMO_ACTOR)
     candidates = select(finding_candidates.c.id).where(finding_candidates.c.run_id.in_(demo_runs))
     conn.execute(delete(candidate_matches).where(candidate_matches.c.candidate_id.in_(candidates)))
-    for table in (findings, finding_candidates, llm_calls, tool_calls):
+    conn.execute(delete(fix_proposals).where(fix_proposals.c.team_id == team_id))
+    for table in (gates, jobs, findings, finding_candidates, llm_calls, tool_calls):
         conn.execute(delete(table).where(table.c.run_id.in_(demo_runs)))
     conn.execute(delete(runs).where(runs.c.team_id == team_id, runs.c.actor == DEMO_ACTOR))
     for table in (cluster_members, clusters, labels, gh_pr_files, gh_pr_links, gh_conflict_samples, gh_check_runs,
@@ -745,10 +880,19 @@ def seed(engine: Engine, slug: str, now: datetime, *, force: bool = False) -> di
         _clear(conn, team_id)
         taxonomy.ensure(conn, team_id, now)
         armature_id = attribution.armature_person(conn, team_id, now)
-        rows = History(team_id, now, armature_id).build()
+        self_heal = conversations.builtin_workflow(conn, fixes.SELF_HEAL, now, kind="fix")
+        history = History(team_id, now, armature_id, self_heal)
+        rows = history.build()
         for table in INSERT_ORDER:
             for start in range(0, len(rows[table]), CHUNK):
                 conn.execute(insert(table), rows[table][start:start + CHUNK])
+        for table, row in history.fix_rows:
+            conn.execute(insert(table).values(**row))
+        # The flags before a merged fix come from the invented history itself, as fixes.track would count them.
+        for row in conn.execute(select(fix_proposals).where(fix_proposals.c.team_id == team_id,
+                                                            fix_proposals.c.state == "merged")).all():
+            conn.execute(update(fix_proposals).where(fix_proposals.c.id == row.id).values(
+                flags_before=fixes.flags(conn, team_id, row.evidence, row.merged_at - fixes.BEFORE, row.merged_at)))
     return {"pull_requests": len(rows[gh_pull_requests]), "reviews": len(rows[gh_reviews]),
             "people": len(rows[people]), "flags": len(rows[finding_candidates]), "runs": len(rows[runs]),
             "llm_calls": len(rows[llm_calls])}

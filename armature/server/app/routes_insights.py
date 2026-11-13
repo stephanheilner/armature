@@ -9,14 +9,22 @@ from contextlib import contextmanager
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, Query, Request
+from fastapi.responses import PlainTextResponse
 from sqlalchemy import Connection, select
 
 from armature.server import defs, rbac, risk
 from armature.server.app.deps import Granted, Server, by_team, require, server
 from armature.server.app.http import ApiError, client_ip
-from armature.server.db.schema import eval_experiments, gh_repos, people
+from armature.server.db.schema import (
+    eval_experiments,
+    fix_proposals,
+    gates,
+    gh_repos,
+    people,
+)
 from armature.server.insights import (
     experiments,
+    fixes,
     metrics,
     people_admin,
     recommendations,
@@ -245,11 +253,42 @@ def get_models(request: Request, days: str = Query("30", max_length=3),
 
 
 @router.get(f"{BASE}/fixes")
-def get_fixes(status: str | None = Query(None, max_length=16),
+def get_fixes(request: Request, status: str | None = Query(None, max_length=16),
               granted: Granted = Depends(require("viewer", by_team()))) -> dict[str, Any]:
     if status and status not in metrics.FIX_STATUSES:
         raise ApiError(400, f"status must be one of {', '.join(metrics.FIX_STATUSES)}.")
-    return metrics.fixes_view()
+    srv, team_id = server(request), granted.target.team_id
+    # Not cached: a fix moves on as its run and gate do, and only someone who may decide sees the gate's nonce.
+    with srv.engine.begin() as conn:
+        fixes.reconcile(conn, team_id, srv.now())
+        found = metrics.fixes_view(conn, team_id, srv.now())
+        ids = [item["gate_id"] for item in found["waiting"] if item["gate_id"]]
+        held = {g.id: g for g in conn.execute(select(gates).where(gates.c.id.in_(ids), gates.c.team_id == team_id))} \
+            if ids else {}
+    for item in found["waiting"]:
+        gate = held.get(item["gate_id"])
+        role = rbac.role_for(granted.access, rbac.Target(team_id=team_id, project_id=gate.project_id)) \
+            if gate is not None else None
+        item["may_decide"] = gate is not None and gate.state == "open" and rbac.at_least(role, "project_lead") \
+            and rbac.at_least(role, gate.min_role)
+        item["expires_at"] = gate.expires_at if gate is not None else None
+        if item["may_decide"]:
+            item["nonce"] = gate.nonce
+    return found
+
+
+@router.get(BASE + "/fixes/{proposal_id}/patch")
+def get_fix_patch(proposal_id: str, request: Request,
+                  granted: Granted = Depends(require("viewer", by_team()))) -> PlainTextResponse:
+    """A fix's stored patch, before anything reaches GitHub, as plain text a browser never renders."""
+    srv, team_id = server(request), granted.target.team_id
+    with srv.engine.connect() as conn:
+        found = conn.execute(select(fix_proposals.c.patch).where(fix_proposals.c.id == proposal_id,
+                                                                 fix_proposals.c.team_id == team_id)).first()
+    if found is None or not found.patch:
+        raise ApiError(404, "No such fix, or it has no change to show.")
+    return PlainTextResponse(found.patch, headers={"X-Content-Type-Options": "nosniff",
+                                                   "Content-Disposition": "inline"})
 
 
 @router.get(f"{BASE}/findings/specialists/{{specialist}}")

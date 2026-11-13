@@ -369,9 +369,17 @@ export function prsAnswer(data, { repoName = '', personName = '' } = {}) {
 
 // "What fixes are waiting on me?"
 export function fixesAnswer(data) {
-  const waiting = (data.waiting || []).length;
+  const items = data.waiting || [];
+  const waiting = items.length;
   if (!waiting) return 'Nothing is waiting for you.';
-  return `${plural(waiting, 'fix', 'fixes')} ${waiting === 1 ? 'is' : 'are'} waiting for your approval.`;
+  // Someone who can't decide is told who does, not that the fixes wait for them.
+  const whom = items.some((item) => item.may_decide) ? 'your approval' : 'a team lead';
+  const first = `${waiting === 1 ? 'One fix is' : `${plural(waiting, 'fix', 'fixes')} are`} waiting for ${whom}.`;
+  const labels = new Set(items.map((item) => item.pattern?.label));
+  const repos = new Set(items.map((item) => item.pattern?.repo));
+  if (labels.size !== 1 || repos.size !== 1 || !items[0].pattern?.label || !items[0].pattern?.repo) return first;
+  const who = waiting === 1 ? 'It targets' : waiting === 2 ? 'Both target' : 'All target';
+  return `${first} ${who} ${categoryPhrase(items[0].pattern.label)} in ${repoShort(items[0].pattern.repo)}.`;
 }
 
 // "What happened in tree-service #4127?"
