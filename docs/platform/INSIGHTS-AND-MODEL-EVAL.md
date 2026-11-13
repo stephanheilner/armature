@@ -175,10 +175,11 @@ dropped deliveries.
 
 ### Backfill
 
-The `pr-insights-backfill` workflow takes a repository as input. It pages
-through pull requests with `gh api graphql`, writes each pull request and its
-children in one transaction, and saves its cursor in `gh_sync_state`, so it
-can stop and resume. It never deletes a child row because a page left it out.
+The server's sync service backfills each tracked repository. It pages
+through pull requests with the GitHub GraphQL API, writes each pull request
+and its children in one transaction, and saves its cursor in
+`gh_sync_state`, so it can stop and resume. It never deletes a child row
+because a page left it out. See decisions 7 and 8.
 
 ### Classifying pushes
 
@@ -383,7 +384,7 @@ same rule to the interactive agent team.
 | Event collection | Server code | Every delivery from a tracked repository |
 | Conflict poller and nightly gap fill | Server code | Schedule |
 | `pr-insights` | Workflow | Webhook rule on `pull_request` opened, synchronized, or closed |
-| `pr-insights-backfill` | Workflow | Run once per repository |
+| GitHub sync and backfill | Server code | Scheduler loop, per tracked repository |
 | `finding-patterns` | Workflow | Weekly schedule |
 | `self-heal` | Workflow | Started from an approved cluster |
 | `model-eval` | Server code plus arm mode | Sampled code-review runs |
@@ -446,3 +447,21 @@ this design:
    the lowest configured tier. Keeping a downward fallback as the last
    resort means a stage on the top tier still recovers, and the recorded
    attribution shows which tier produced the output.
+7. **Polling is the source of truth for GitHub data.** A server sync service
+   polls each tracked repository with GraphQL every few minutes, newest
+   updates first, down to its saved watermark, and backfills history from a
+   saved cursor. Webhook deliveries are collected as they arrive, but only
+   to cut latency. GraphQL's timeline reports force pushes, so a missing
+   webhook subscription costs freshness, not data. A repository tracked by
+   two teams is synced separately for each team. Backfill runs in this
+   service and not as a workflow, because runners can't write to the
+   database.
+8. **Backfill depth and rate limits.** Backfill reaches back 18 months by
+   default, set by `insights.backfill_since`. Check runs are kept for each
+   pull request's final head and for heads that received a review. Sync
+   pauses until the rate-limit window resets whenever fewer than 1,500
+   GraphQL points remain, so live reviews that share the token keep
+   working.
+9. **People are team-scoped.** `people` carries `team_id`, like every other
+   new table.
+
