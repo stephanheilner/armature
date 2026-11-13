@@ -104,8 +104,8 @@ GitHub history, written from webhooks and from backfill:
 | `gh_repos` | `(team_id, gh_repo_id)` | A tracked repository, its optional `project_id`, and whether tracking is on |
 | `gh_pull_requests` | `(team_id, gh_pr_id)` | Number, author's GitHub ID and login at the time, base and head refs, state, created, merged, and closed times, and the merge commit |
 | `gh_pushes` | `(pr_row_id, after_sha)` | `before_sha`, `base_sha`, pusher, push class, the evidence for the class, and its confidence |
-| `gh_reviews` | `(team_id, gh_review_id)` | Reviewer, state, head SHA, submitted time, and comment count |
-| `gh_review_comments` | `(team_id, gh_comment_id)` | Author, path, line, body, and head SHA |
+| `gh_reviews` | `(team_id, gh_review_id)` | Reviewer, state, head SHA, submitted time, comment count, and body length |
+| `gh_review_comments` | `(team_id, gh_comment_id)` | Author, path, line, head SHA, body length, and URL. The text stays on GitHub. |
 | `gh_check_runs` | `(team_id, gh_check_run_id)` | Name, head SHA, conclusion, and duration |
 | `gh_pr_commits` | `(team_id, commit_sha)` | Which pull request landed each commit on the base branch |
 | `gh_pr_links` | `(from_pr, to_pr, kind)` | A revert or fix linked to the pull request it corrects, with evidence, confidence, and detector version |
@@ -418,10 +418,13 @@ this design:
 
 ## Decisions
 
-1. **Retention.** Human review comment bodies are nulled after 180 days, set
-   by the `insights.comment_retention_days` setting. Counts, lengths, labels,
-   and every metric are kept indefinitely. Labels are computed long before
-   the bodies expire, so nothing a report reads is lost.
+1. **Comment text isn't stored.** GitHub keeps review comments on merged
+   pull requests, and `gh api` reads them. The `gh_review_comments` and
+   `gh_reviews` rows keep the GitHub ID, author, path, line, head SHA, time,
+   body length, and URL, and the labels live in `labels`. The classifier
+   reads the text from the webhook payload when the comment arrives, and a
+   relabel refetches it with GraphQL, about 100 comments per request. No
+   retention rule is needed, and the database holds no one's comment text.
 2. **Repositories without a project.** A repository is tracked through
    `gh_repos` and needs no Armature project. Requiring a project would mean
    creating projects for teams Armature doesn't serve.
