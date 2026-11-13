@@ -11,18 +11,27 @@ from collections import Counter
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import Connection, exists, insert, select
+from sqlalchemy import Connection, exists, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from armature.server.db import new_id
-from armature.server.db.schema import gh_pr_commits, gh_pr_files, gh_pr_links, gh_pull_requests
+from armature.server.db.schema import (
+    gh_pr_commits,
+    gh_pr_files,
+    gh_pr_links,
+    gh_pull_requests,
+    labels,
+)
+from armature.server.insights import labeling
 from armature.server.insights.collect import _found_or_added
+from armature.server.insights.metrics import CHANGE_KIND
 
 DETECTOR_VERSION = "1"
 WINDOW = timedelta(days=90)
 LINKS_MAX = 3
 FILES_MAX = 100
 TITLE_CONFIDENCE = 0.4
+JIRA_CONFIDENCE = 0.7
 OVERLAP_MIN = 2
 FIX_TITLE = re.compile(r"^\s*(?:bug\s?)?fix(?:es|ed)?\b", re.IGNORECASE)
 # Fixes to spelling, linting, or CI correct no earlier pull request's behavior.
@@ -64,19 +73,34 @@ def counts(path: str) -> bool:
                 or "/generated/" in f"/{path}")
 
 
+def jira_bugs(conn: Connection, team_id: str, pr_row_ids: list[str]) -> set[str]:
+    """The pull requests among ``pr_row_ids`` whose Jira issue type makes them a bug fix."""
+    return set(conn.execute(select(labels.c.subject_id).where(
+        labels.c.team_id == team_id, labels.c.subject_kind == CHANGE_KIND,
+        labels.c.taxonomy_version == labeling.CHANGE_VERSION, labels.c.label == labeling.BUG_FIX,
+        labels.c.labeler.startswith(labeling.JIRA, autoescape=True), labels.c.subject_id.in_(pr_row_ids))).scalars())
+
+
 def link_fixes(conn: Connection, team_id: str, pr_row_ids: list[str], now: datetime) -> int:
     """Link each merged fix among ``pr_row_ids`` to up to LINKS_MAX merged pull requests that last touched at least
     OVERLAP_MIN of its files in the WINDOW before it merged. Returns how many links are new.
 
-    A fix that has links keeps them, so rerunning never adds past the cap.
+    A fix by its Jira issue type links at JIRA_CONFIDENCE, else a fix by its title at TITLE_CONFIDENCE. A fix that has
+    links keeps them, so rerunning never adds past the cap, and a Jira bug raises their confidence.
     """
     made = 0
+    bugs = jira_bugs(conn, team_id, pr_row_ids)
     for fix in conn.execute(select(gh_pull_requests).where(gh_pull_requests.c.id.in_(pr_row_ids),
                                                            gh_pull_requests.c.team_id == team_id,
                                                            gh_pull_requests.c.state == "merged",
                                                            gh_pull_requests.c.merged_at_gh.is_not(None))).all():
-        if not is_fix(fix.title) or conn.execute(select(gh_pr_links.c.id).where(
-                gh_pr_links.c.from_pr_row_id == fix.id, gh_pr_links.c.kind == "fix").limit(1)).first() is not None:
+        confidence = JIRA_CONFIDENCE if fix.id in bugs else TITLE_CONFIDENCE
+        if fix.id not in bugs and not is_fix(fix.title):
+            continue
+        if conn.execute(select(gh_pr_links.c.id).where(gh_pr_links.c.from_pr_row_id == fix.id,
+                                                       gh_pr_links.c.kind == "fix").limit(1)).first() is not None:
+            conn.execute(update(gh_pr_links).where(gh_pr_links.c.from_pr_row_id == fix.id, gh_pr_links.c.kind == "fix",
+                                                   gh_pr_links.c.confidence < confidence).values(confidence=confidence))
             continue
         keys = [r.path_key for r in conn.execute(select(gh_pr_files.c.path_key, gh_pr_files.c.path).where(
             gh_pr_files.c.pr_row_id == fix.id)) if counts(r.path)]
@@ -104,6 +128,6 @@ def link_fixes(conn: Connection, team_id: str, pr_row_ids: list[str], now: datet
                                                         "kind": "fix"},
                                     {"team_id": team_id, "evidence": {"title": (fix.title or "")[:200],
                                                                       "files": files[target]},
-                                     "confidence": TITLE_CONFIDENCE, "detector_version": DETECTOR_VERSION,
+                                     "confidence": confidence, "detector_version": DETECTOR_VERSION,
                                      "created_at": now})[1]
     return made

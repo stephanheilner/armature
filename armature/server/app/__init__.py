@@ -72,7 +72,7 @@ def create_app(cfg: ServerConfig, engine: Engine, keyring: Keyring, *, clock: Ca
     envs = environments.EnvironmentService(engine, keyring, cfg, clock=clock)
     scheduler = pollers.Scheduler(engine, keyring, clock=clock, transport=lambda: app.state.vendor_transport)
     syncer = github_sync.SyncService(engine, keyring, clock=clock, transport=lambda: app.state.vendor_transport)
-    insights = insights_jobs.Jobs(engine, keyring, clock=clock)
+    insights = insights_jobs.Jobs(engine, keyring, clock=clock, transport=lambda: app.state.vendor_transport)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:

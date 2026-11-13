@@ -18,6 +18,10 @@ from armature.server.insights import taxonomy
 BATCH = 20
 TEXT_CAP = 800
 MODEL_SETTING = "insights.label_model"
+COMMENT_VERSION = "comment-v1"
+CHANGE_VERSION = "change-v1"
+BUG_FIX = "bug-fix"
+JIRA = "jira:"
 CHEAP = tuple(re.compile(rf"\b{word}\b") for word in ("haiku", "mini", "small"))
 SCHEMA = {
     "type": "object",
@@ -33,11 +37,21 @@ SCHEMA = {
 @dataclass
 class Totals:
     labeled: int = 0
+    by_jira: int = 0
+    unavailable: int = 0
+    attempted: int = 0
     calls: int = 0
     cost_usd: float = 0.0
     input_tokens: int = 0
     output_tokens: int = 0
     labeler: str | None = None
+
+    def spent(self, alias: str, done: Any) -> None:
+        self.calls += 1
+        self.cost_usd += done.cost_usd
+        self.input_tokens += done.input_tokens
+        self.output_tokens += done.output_tokens
+        self.labeler = f"{alias}:{done.model}"
 
 
 def default_alias(conn: Connection, team_id: str) -> tuple[str, str]:
@@ -114,36 +128,55 @@ def _store(engine: Engine, team_id: str, chunk: list[tuple[str, str, dict[str, A
                      "label": category if category in taxonomy.CATEGORIES else taxonomy.OTHER,
                      "confidence": _confidence(given.get("confidence")), "labeler": labeler[:191],
                      "created_at": now})
+    return insert_labels(engine, team_id, rows)
+
+
+def insert_labels(engine: Engine, team_id: str, rows: list[dict[str, Any]]) -> int:
+    """Store the label rows no other pass stored first, all or none. Returns how many subjects it labeled."""
     if not rows:
         return 0
     try:
         with engine.begin() as conn:
-            stored = {(r.subject_kind, r.subject_id) for r in conn.execute(
-                select(labels.c.subject_kind, labels.c.subject_id).where(
-                    labels.c.team_id == team_id, labels.c.taxonomy_version == taxonomy.VERSION,
+            stored = {(r.subject_kind, r.subject_id, r.taxonomy_version) for r in conn.execute(
+                select(labels.c.subject_kind, labels.c.subject_id, labels.c.taxonomy_version).where(
+                    labels.c.team_id == team_id, labels.c.taxonomy_version.in_({r["taxonomy_version"] for r in rows}),
                     labels.c.subject_kind.in_({r["subject_kind"] for r in rows}),
                     labels.c.subject_id.in_([r["subject_id"] for r in rows])))}
-            rows = [r for r in rows if (r["subject_kind"], r["subject_id"]) not in stored]
+            rows = [r for r in rows if (r["subject_kind"], r["subject_id"], r["taxonomy_version"]) not in stored]
             if rows:
                 conn.execute(insert(labels), rows)
     except IntegrityError:
         # Another pass labeled some of these first. The rest stay unlabeled for the next pass.
         return 0
-    return len(rows)
+    return len({(r["subject_kind"], r["subject_id"]) for r in rows})
+
+
+def audit_spend(engine: Engine, team_id: str, version: str, totals: Totals) -> None:
+    """Audit a pass's model spend, as label-findings does, when it made any call."""
+    if not totals.calls:
+        return
+    with engine.begin() as conn:
+        audit.record(conn, action="insights.label", actor_id=None, team_id=team_id, target_kind="taxonomy",
+                     target_id=version,
+                     detail={"labeler": totals.labeler, "labeled": totals.labeled,
+                             "labeled_by_model": totals.labeled - totals.by_jira - totals.unavailable,
+                             "labeled_by_jira": totals.by_jira, "unavailable": totals.unavailable, "calls": totals.calls,
+                             "cost_usd": round(totals.cost_usd, 6), "input_tokens": totals.input_tokens,
+                             "output_tokens": totals.output_tokens})
 
 
 def label(engine: Engine, keyring: Any, team_id: str, alias: str, *, limit: int | None = None,
-          now: datetime | None = None) -> Totals:
+          now: datetime | None = None, totals: Totals | None = None) -> Totals:
     """Label up to ``limit`` of the team's unlabeled candidates and findings, and audit what it spent.
 
     An item the model leaves out stays unlabeled for the next pass. Raises llm.LLMError when a call fails, after
-    keeping and auditing the labels of the calls before it.
+    keeping and auditing the labels of the calls before it, which ``totals`` still counts when given.
     """
     now = now or utcnow()
     with engine.begin() as conn:
         taxonomy.ensure(conn, team_id, now)
         call = llm.prepare(conn, keyring, team_id, alias)
-    totals = Totals()
+    totals = totals if totals is not None else Totals()
     remaining = limit
     try:
         while remaining is None or remaining > 0:
@@ -154,11 +187,8 @@ def label(engine: Engine, keyring: Any, team_id: str, alias: str, *, limit: int 
                 break
             done = call.complete(_system(), [{"role": "user", "content": json.dumps(
                 {"items": [_item(i, fields) for i, (_, _, fields) in enumerate(chunk)]})}], SCHEMA)
-            totals.calls += 1
-            totals.cost_usd += done.cost_usd
-            totals.input_tokens += done.input_tokens
-            totals.output_tokens += done.output_tokens
-            totals.labeler = f"{alias}:{done.model}"
+            totals.attempted += len(chunk)
+            totals.spent(alias, done)
             stored = _store(engine, team_id, chunk, done.data, totals.labeler, now)
             totals.labeled += stored
             if remaining is not None:
@@ -167,12 +197,6 @@ def label(engine: Engine, keyring: Any, team_id: str, alias: str, *, limit: int 
                 # Nothing the model answered could be stored, so asking again would spend on the same items.
                 break
     finally:
-        if totals.calls:
-            with engine.begin() as conn:
-                audit.record(conn, action="insights.label", actor_id=None, team_id=team_id, target_kind="taxonomy",
-                             target_id=taxonomy.VERSION,
-                             detail={"labeler": totals.labeler, "labeled": totals.labeled, "calls": totals.calls,
-                                     "cost_usd": round(totals.cost_usd, 6), "input_tokens": totals.input_tokens,
-                                     "output_tokens": totals.output_tokens})
+        audit_spend(engine, team_id, taxonomy.VERSION, totals)
     return totals
 

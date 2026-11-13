@@ -1,4 +1,5 @@
-"""The daily labeling and weekly clustering of findings, run per team by a daemon like the trigger scheduler.
+"""The daily labeling of findings, review comments, and change types, and the weekly clustering of findings, run per
+team by a daemon like the trigger scheduler.
 
 Each team's next run of each job is a settings row. A server claims a due slot by moving its next run forward with a
 compare-and-set on updated_at, so two servers never run one team's job at once. Tests call tick() themselves.
@@ -10,8 +11,10 @@ import threading
 from collections import defaultdict
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Any
 
+import httpx
 from sqlalchemy import Connection, Engine, delete, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
@@ -26,7 +29,13 @@ from armature.server.db.schema import (
     settings,
     teams,
 )
-from armature.server.insights import labeling, metrics, taxonomy
+from armature.server.insights import (
+    change_types,
+    comment_labels,
+    labeling,
+    metrics,
+    taxonomy,
+)
 
 log = logging.getLogger(__name__)
 
@@ -84,25 +93,43 @@ def daily_cap(engine: Engine, team_id: str) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else DAILY_CAP
 
 
-def label_team(engine: Engine, keyring: Keyring, team_id: str, now: datetime) -> labeling.Totals | None:
-    """Label up to the daily cap of the team's unlabeled findings. None when there was nothing to label or no model.
+def label_team(engine: Engine, keyring: Keyring, team_id: str, now: datetime,
+               transport: httpx.BaseTransport | None = None) -> dict[str, labeling.Totals]:
+    """Label the team's findings, then review comments, then merged pull requests' change types, all within one
+    daily cap. Returns the totals of each pass that ran, by name.
 
-    labeling.label audits what it spent, as label-findings does.
+    Without a model, or once a model call fails, only Jira issue types label anything. Each pass audits what it spent,
+    as label-findings does.
     """
-    cap = daily_cap(engine, team_id)
+    left = daily_cap(engine, team_id)
+    if not left:
+        return {}
     with engine.connect() as conn:
-        if not cap or not labeling._unlabeled(conn, team_id, 1):
-            return None
         try:
-            alias, _ = labeling.default_alias(conn, team_id)
+            alias: str | None = labeling.default_alias(conn, team_id)[0]
         except llm.LLMError as exc:
-            log.warning("labeling findings for team %s skipped: %s", team_id, exc.message)
-            return None
-    try:
-        return labeling.label(engine, keyring, team_id, alias, limit=cap, now=now)
-    except llm.LLMError as exc:
-        log.warning("labeling findings for team %s stopped: %s", team_id, exc.message)
-        return None
+            log.warning("labeling for team %s has no model, so only Jira issue types label: %s", team_id, exc.message)
+            alias = None
+        findings = bool(labeling._unlabeled(conn, team_id, 1))
+    # Each pass: its name, whether it needs a model, whether it has work, and how to run it.
+    passes: tuple[tuple[str, bool, bool, Callable[..., Any]], ...] = (
+        ("findings", True, findings, labeling.label),
+        ("comments", True, True, partial(comment_labels.label, transport=transport)),
+        ("changes", False, True, partial(change_types.label, transport=transport)),
+    )
+    done: dict[str, labeling.Totals] = {}
+    for name, needs_model, has_work, run in passes:
+        if left <= 0 or not has_work or (needs_model and alias is None):
+            continue
+        totals = done[name] = labeling.Totals()
+        try:
+            run(engine, keyring, team_id, alias, limit=left, now=now, totals=totals)
+        except llm.LLMError as exc:
+            log.warning("labeling %s for team %s stopped, so only Jira issue types label: %s", name, team_id,
+                        exc.message)
+            alias = None
+        left -= totals.attempted
+    return done
 
 
 def _area(path: str | None) -> str | None:
@@ -183,11 +210,12 @@ class Jobs:
     """Every ``interval`` seconds, runs each team's due labeling and clustering slots in turn."""
 
     def __init__(self, engine: Engine, keyring: Keyring, *, clock: Callable[[], datetime] = utcnow,
-                 interval: float = TICK_S):
+                 interval: float = TICK_S, transport: Callable[[], httpx.BaseTransport | None] = lambda: None):
         self.engine = engine
         self.keyring = keyring
         self.interval = interval
         self._clock = clock
+        self._transport = transport
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -218,7 +246,7 @@ class Jobs:
             now = self._clock()
             try:
                 if claim(self.engine, team_id, LABEL_SLOT, now, next_day(now)):
-                    label_team(self.engine, self.keyring, team_id, now)
+                    label_team(self.engine, self.keyring, team_id, now, self._transport())
                 if claim(self.engine, team_id, CLUSTER_SLOT, now, next_monday(now)):
                     cluster(self.engine, team_id, now)
             except Exception as exc:
