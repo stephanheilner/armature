@@ -58,6 +58,7 @@ PREVIEW_LINES = 12
 LINE_MAX = 200
 BEFORE = timedelta(days=30)
 PATCH_MAX = 200 * 1024
+DELETE_TRIES = 8
 WRITE = {"contents": "write", "pull_requests": "read"}
 NOTHING = "Nothing to fix was found."
 TOO_LARGE = "The fix was too large to review here."
@@ -524,16 +525,19 @@ def leftovers(conn: Connection, team_id: str) -> list[Any]:
     pushed = select(tc.id).where(tc.run_id == fp.run_id, tc.tool == "github.push", tc.outcome == "approved").exists()
     deleted = select(tc.id).where(tc.run_id == fp.run_id, tc.tool == "github.delete-branch",
                                   tc.outcome == "ok").exists()
-    return conn.execute(select(fp.id, fp.run_id, fp.project_id, fp.repo_row_id, fp.branch).where(
-        fp.team_id == team_id, fp.state == "failed", fp.pr_number.is_(None), fp.run_id.is_not(None),
-        fp.repo_row_id.is_not(None), fp.branch.startswith(BRANCH_PREFIX), pushed, ~deleted)).all()
+    tries = select(func.count(tc.id)).where(tc.run_id == fp.run_id, tc.tool == "github.delete-branch",
+                                            tc.outcome == "failed").scalar_subquery()
+    return conn.execute(select(fp.id, fp.run_id, fp.project_id, fp.repo_row_id, fp.branch, tries.label("tries"))
+                        .where(fp.team_id == team_id, fp.state == "failed", fp.pr_number.is_(None),
+                               fp.run_id.is_not(None), fp.repo_row_id.is_not(None),
+                               fp.branch.startswith(BRANCH_PREFIX), pushed, ~deleted, tries < DELETE_TRIES)).all()
 
 
 def sweep(engine: Engine, keyring: Keyring, team_id: str, now: datetime,
           transport: httpx.BaseTransport | None = None) -> int:
     """Delete, from the server, each leftover branch a run's own cleanup didn't, by delete_branch's rules, and
-    record each try on the run as its cleanup would. A failed try is tried again next time. Returns how many it
-    deleted."""
+    record each try on the run as its cleanup would. A failed try is tried again next time, up to DELETE_TRIES
+    tries, after which the proposal's failure_reason says so. Returns how many it deleted."""
     from armature.server.insights import ghapi
 
     with engine.connect() as conn:
@@ -559,6 +563,12 @@ def sweep(engine: Engine, keyring: Keyring, team_id: str, now: datetime,
                 id=new_id(), run_id=row.run_id, team_id=team_id, project_id=row.project_id, step_id="reconcile",
                 tool="github.delete-branch", mode="live", outcome=outcome,
                 target=f"{repo.full_name.lower()}:{row.branch}"[:191], detail=result, created_at=now))
+            if outcome == "failed" and row.tries + 1 >= DELETE_TRIES:
+                reason = conn.execute(select(fix_proposals.c.failure_reason)
+                                      .where(fix_proposals.c.id == row.id)).scalar()
+                gone = f"Its branch {row.branch} couldn't be deleted after {DELETE_TRIES} tries. Delete it on GitHub."
+                _set(conn, row.id, now, states=("failed",),
+                     failure_reason=f"{reason} {gone}" if reason else gone)
         deleted += result.get("deleted") is True
     return deleted
 

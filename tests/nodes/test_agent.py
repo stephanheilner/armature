@@ -318,6 +318,80 @@ async def test_a_comparison_runs_override_sets_the_stages_model_effort_and_recor
     assert (cost["requested_effort"], cost["alias"]) == ("xhigh", "opus")
 
 
+GATEWAY_ENV = {"ANTHROPIC_BASE_URL": "https://gw.example.com", "ANTHROPIC_AUTH_TOKEN": "gw-token",
+               "ANTHROPIC_DEFAULT_HAIKU_MODEL": "gateway-model", "ANTHROPIC_SMALL_FAST_MODEL": "gateway-model",
+               "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+PRICES = {"input": 1, "output": 4, "cache_read": 0.1, "cache_write": 1.25}
+# The fixture's result: 4100 input, 90 output, 8192 cache read, and 2048 cache write tokens.
+PRICED = (4100 * 1 + 90 * 4 + 8192 * 0.1 + 2048 * 1.25) / 1e6
+
+
+async def test_a_variant_on_a_gateway_alias_gets_only_the_gateways_env_and_its_prices(stub, tmp_path, monkeypatch):
+    monkeypatch.setenv(MODELS_ENV, json.dumps({
+        "sonnet": {"model": "us.anthropic.claude-sonnet-5-5", "provider": "bedrock", "alias": "sonnet",
+                   "env": {"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_BEARER_TOKEN_BEDROCK": "bedrock-token"}},
+        "fast": {"model": "gateway-model", "provider": "anthropic", "alias": "fast", "env": GATEWAY_ENV,
+                 "prices": PRICES}}))
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "host-token")
+    monkeypatch.setenv(OVERRIDES_ENV, json.dumps({"review": {"model": "gateway-model", "alias": "fast"}}))
+    recorder = Recorder()
+    node = AgentNode(stage(), root=tmp_path, emitter=recorder, step_id="review")
+    await node.execute({})
+    [call] = stub.calls()
+    argv, env = call["argv"], call["env"]
+    assert argv[argv.index("--model") + 1] == "gateway-model"
+    assert {name: env.get(name) for name in GATEWAY_ENV} == GATEWAY_ENV
+    assert not {"CLAUDE_CODE_USE_BEDROCK", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_API_KEY"} & set(env)
+    [cost] = [payload for kind, _, payload in recorder.events if kind == "cost"]
+    assert (cost["provider"], cost["alias"]) == ("anthropic", "fast")
+    assert cost["cost_usd"] == pytest.approx(PRICED) and node.total_cost_usd == pytest.approx(PRICED)
+
+
+def _priced_result(subtype="success"):
+    return json.dumps({"type": "result", "subtype": subtype, "is_error": subtype != "success", "result": "ok",
+                       "session_id": SESSION, "total_cost_usd": 0.002,
+                       "usage": {"input_tokens": 1, "output_tokens": 1},
+                       "modelUsage": {"gateway-model": {"inputTokens": 1000, "outputTokens": 100,
+                                                        "cacheReadInputTokens": 2000, "cacheCreationInputTokens": 0,
+                                                        "costUSD": 0},
+                                      "claude-haiku-5-5": {"inputTokens": 50, "outputTokens": 5, "costUSD": 0.002}}})
+
+
+@pytest.mark.parametrize("subtype", ["success", "error_max_budget_usd"])
+async def test_only_the_alias_models_usage_is_priced_and_the_rest_keeps_its_reported_cost(stub, tmp_path,
+                                                                                         monkeypatch, subtype):
+    monkeypatch.setenv(MODELS_ENV, json.dumps({"sonnet": {"model": "gateway-model", "alias": "sonnet",
+                                                          "env": GATEWAY_ENV, "prices": PRICES}}))
+    stub.plan({"lines": [_priced_result(subtype)]})
+    recorder = Recorder()
+    node = AgentNode(stage(), root=tmp_path, emitter=recorder, step_id="review")
+    if subtype == "success":
+        await node.execute({})
+    else:
+        with pytest.raises(AgentError, match=subtype):
+            await node.execute({})
+    priced = (1000 * 1 + 100 * 4 + 2000 * 0.1) / 1e6
+    [cost] = [payload for kind, _, payload in recorder.events if kind == "cost"]
+    assert cost["model_usage"]["gateway-model"]["cost_usd"] == pytest.approx(priced)
+    assert cost["model_usage"]["claude-haiku-5-5"]["cost_usd"] == 0.002
+    assert cost["cost_usd"] == pytest.approx(priced + 0.002)
+    assert cost["cost_usd"] == pytest.approx(sum(u["cost_usd"] for u in cost["model_usage"].values()))
+    assert node.total_cost_usd == pytest.approx(priced + 0.002)
+
+
+async def test_prices_apply_only_to_the_model_the_alias_names(stub, tmp_path, monkeypatch):
+    monkeypatch.setenv(MODELS_ENV, json.dumps({"sonnet": {"model": "us.anthropic.claude-sonnet-5-5", "alias": "sonnet",
+                                                          "env": {}, "prices": PRICES}}))
+    node = AgentNode(stage(), root=tmp_path)
+    await node.execute({})
+    assert node.total_cost_usd == pytest.approx(PRICED)
+    monkeypatch.setenv(OVERRIDES_ENV, json.dumps({"review": {"model": "claude-other-5-5"}}))
+    node = AgentNode(stage(), root=tmp_path)
+    await node.execute({})
+    assert node.total_cost_usd == pytest.approx(0.04213)
+
+
 async def test_a_stand_in_output_answers_the_stage_with_no_session(stub, tmp_path, monkeypatch):
     schema = {"type": "object", "required": ["level"], "properties": {"level": {"enum": ["low", "high"]}}}
     monkeypatch.setenv(OVERRIDES_ENV, json.dumps({"review": {"output": {"level": "low", "commit": "a" * 40}}}))

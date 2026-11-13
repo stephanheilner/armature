@@ -437,6 +437,35 @@ Each arm gets recall, precision, unique valid findings, cost, and latency.
   overrepresented.
 - Each experiment has a daily budget. Arms stop starting when it's spent.
 
+### Comparing a model on another provider
+
+A model variant can name an alias in place of a model id, in the `alias`
+field of the create request. The variant is stored as the alias and the
+model id it names, and the variant arm runs on that alias, so it gets that
+provider's credential and environment. Without an alias, a model variant
+runs on the baseline's provider with the baseline's credential.
+
+The alias resolves in each review-pass workflow's project, as the baseline
+does, and the variant is refused unless every project resolves it to the same
+provider and model. An alias on a provider with an `api_base` needs a price
+on that provider first, so its cost can be compared.
+
+When the alias resolves to another provider than the baseline's, only an
+admin can create the experiment, because the variant arm sends reviews to
+that provider. A team lead can still name an alias or a model id that the
+baseline's provider serves. The Add comparison form offers an admin each
+alias the team can use on another provider, labeled with that provider's
+kind.
+
+When both sides run the same model, the question and the recommendation
+name each side's alias, such as "Claude Opus 4.6 (mirror) instead of Claude
+Opus 4.6 (review)".
+
+Approving a cross-provider recommendation sets the specialist's `model:` to
+the variant's alias. It never adds the variant's model id to the baseline's
+provider. It needs an admin, like any model change, and it refuses when the
+alias names another model than the one compared. See [Provider prices](DESIGN.md#provider-prices).
+
 ### Recommendations
 
 The weekly job reads `eval_scores` and writes recommendations in this form:

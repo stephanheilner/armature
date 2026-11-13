@@ -799,8 +799,11 @@ On a server, the job bundle carries each skill's current body and, for each
 model alias, the model id and the provider's credential, for agent steps in
 the workflow and in every workflow it calls. Skills, aliases, and
 `agent.git_hosts` resolve project, then team, then instance, and a trigger
-secret or setting can't replace them. A run from a server fails when a model
-alias isn't in its bundle. Only a local run uses `model:` as a literal model
+secret or setting can't replace them. An alias on an `anthropic` provider
+with an `api_base` runs Claude Code against that gateway, and an alias with
+provider prices is priced from its tokens. See
+[Gateway providers](platform/DESIGN.md#gateway-providers). A run from a server
+fails when a model alias isn't in its bundle. Only a local run uses `model:` as a literal model
 id with the credential variables of its own environment. A workflow with an
 `agent:` step requires the runner capabilities `git` and its harness name.
 

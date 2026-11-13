@@ -820,6 +820,19 @@ def test_a_server_delete_that_fails_is_tried_again(sqlite_engine, keyring, clock
     assert _cleanups(sqlite_engine, run) == ["failed", "ok"] and len(vendor.writes("DELETE")) == 2
 
 
+def test_a_server_delete_stops_after_its_last_try_and_says_so(sqlite_engine, keyring, clock, world, heal, vendor):
+    run = _leftover(sqlite_engine, keyring, clock, world, heal)
+    vendor.deletes = [502] * (fixes.DELETE_TRIES + 1)
+    for _ in range(fixes.DELETE_TRIES + 2):
+        assert _sweep(sqlite_engine, keyring, clock, world, vendor) == 0
+        clock.advance(seconds=1)
+    assert _cleanups(sqlite_engine, run) == ["failed"] * fixes.DELETE_TRIES
+    assert len(vendor.writes("DELETE")) == fixes.DELETE_TRIES
+    assert _proposal_row(sqlite_engine, run.proposal).failure_reason == (
+        f"The fix run stopped responding. Its branch {run.branch} couldn't be deleted after {fixes.DELETE_TRIES} "
+        "tries. Delete it on GitHub.")
+
+
 def test_the_server_deletes_only_a_pushed_branch_with_no_pull_request(sqlite_engine, keyring, clock, world, heal,
                                                                       vendor):
     run = _leftover(sqlite_engine, keyring, clock, world, heal)

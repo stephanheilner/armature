@@ -116,6 +116,24 @@ def current_setting(conn: Connection, team_id: str, project_id: str | None,
     raise ExperimentError(409, f"No review-pass workflow in this team has a {specialist} step to compare.")
 
 
+def resolve_variant(conn: Connection, team_id: str, project_id: str | None, specialist: str, alias: str) -> Any:
+    """The provider row and model ``alias`` names for every review-pass with a specialist step, resolved in each
+    one's project as the baseline is. Refused unless they all agree."""
+    found = {}
+    for row in review_passes(conn, team_id, project_id):
+        agent = agent_stage(defs.body_of(conn, defs.WORKFLOW, row.id, row.current_version), specialist)
+        if agent is None or not isinstance(agent.get("model"), str):
+            continue
+        hit = defs.resolve_alias(conn, alias, team_id, row.project_id)
+        if hit is None:
+            raise ExperimentError(400, f"No provider defines the alias {alias} for every review-pass workflow.")
+        found[(hit[0].id, hit[1])] = hit
+    if len(found) != 1:
+        raise ExperimentError(400, f"The alias {alias} names another provider or model in another project's "
+                                   "review-pass workflow.")
+    return next(iter(found.values()))
+
+
 def baseline(conn: Connection, team_id: str, project_id: str | None, specialist: str) -> dict[str, Any]:
     return current_setting(conn, team_id, project_id, specialist)[0]
 
@@ -132,17 +150,20 @@ def _number(body: dict[str, Any], name: str, integer: bool) -> Any:
 def create(conn: Connection, team_id: str, body: Any, *, actor_id: str, now: datetime, ip: str | None,
            is_admin: bool = False) -> Any:
     """Start an experiment. A team lead may compare only a model an alias on the specialist's provider already
-    names, within LEAD_LIMITS. An admin may compare any model id, at any limit."""
+    names, within LEAD_LIMITS. An admin may compare any model id, or an alias on another provider, at any limit."""
     if not isinstance(body, dict):
         raise ExperimentError(400, "The body must be an object.")
     specialist, variable, value = body.get("specialist"), body.get("variable"), body.get("variant")
+    alias = body.get("alias") if variable == "model" else None
+    if alias is not None and not (isinstance(alias, str) and defs.ALIAS.fullmatch(alias)):
+        raise ExperimentError(400, "An alias must be a model alias, such as review.")
     if specialist not in risk.SPECIALISTS:
         raise ExperimentError(400, f"specialist must be one of {', '.join(risk.SPECIALISTS)}.")
     if variable not in EVAL_VARIABLES:
         raise ExperimentError(400, "variable must be model or effort.")
     if variable == "effort" and value not in EFFORTS:
         raise ExperimentError(400, f"An effort must be one of {', '.join(EFFORTS)}.")
-    if variable == "model" and not (isinstance(value, str) and defs.MODEL_ID.fullmatch(value)):
+    if variable == "model" and alias is None and not (isinstance(value, str) and defs.MODEL_ID.fullmatch(value)):
         raise ExperimentError(400, "A model must be a model id, such as claude-sonnet-4-6.")
     project_id = body.get("project_id") or None
     if project_id is not None and conn.execute(select(projects.c.id).where(
@@ -154,11 +175,24 @@ def create(conn: Connection, team_id: str, body: Any, *, actor_id: str, now: dat
         raise ExperimentError(403, f"Only an admin can set {' or '.join(over)} above "
                                    f"{' and '.join(f'{LEAD_LIMITS[n]:g}' for n in over)}.")
     current, provider = current_setting(conn, team_id, project_id, specialist)
+    variant: dict[str, Any] = {variable: value}
+    crosses = False
+    if alias is not None:
+        found = resolve_variant(conn, team_id, project_id, specialist, alias)
+        config = found[0].config or {}
+        if config.get("api_base") and not (config.get("prices") or {}).get(alias):
+            raise ExperimentError(400, f"Set a price for {alias} on its provider first, so its cost can be compared.")
+        value, variant = found[1], {"model": found[1], "alias": alias}
+        crosses = provider is None or found[0].id != provider.id
+        # The variant arm runs on that provider, with its credential, so only an admin may send reviews there.
+        if crosses and not is_admin:
+            raise ExperimentError(403, "That alias is on another provider. Only an admin can compare models across "
+                                       "providers.")
     named = set((provider.aliases or {}).values()) if provider is not None else set()
     if variable == "model" and not is_admin and value not in named:
         raise ExperimentError(403, "Pick a model one of this provider's aliases already names. Only an admin can "
                                    "compare any model.")
-    if current.get(variable) == value:
+    if alias == current.get("alias") or (current.get(variable) == value and not crosses):
         raise ExperimentError(400, f"The {specialist} step already runs that {variable}.")
     open_one = conn.execute(select(eval_experiments.c.id).where(
         eval_experiments.c.team_id == team_id, eval_experiments.c.specialist == specialist,
@@ -170,11 +204,12 @@ def create(conn: Connection, team_id: str, body: Any, *, actor_id: str, now: dat
     experiment_id = new_id()
     conn.execute(insert(eval_experiments).values(
         id=experiment_id, team_id=team_id, project_id=project_id, specialist=specialist, variable=variable,
-        baseline=current, variant={variable: value}, status="running", created_at=now, created_by=actor_id,
+        baseline=current, variant=variant, status="running", created_at=now, created_by=actor_id,
         **numbers))
     audit.record(conn, action="insights.experiment.create", actor_id=actor_id, team_id=team_id,
                  target_kind="experiment", target_id=experiment_id,
-                 detail={"specialist": specialist, "variable": variable, "variant": value, "baseline": current,
+                 detail={"specialist": specialist, "variable": variable, "variant": value, "alias": alias,
+                         "baseline": current,
                          "project_id": project_id, **numbers}, ip=ip)
     return get(conn, team_id, experiment_id)
 

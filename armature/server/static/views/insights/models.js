@@ -1,5 +1,6 @@
 // "Is the extra model spend worth it?" Spend, where it goes, comparisons, and recommendations waiting for approval.
 import { element } from '../../dom.js';
+import { kindLabel } from '../providers.js';
 import { dotPlot } from './chart.js';
 import { MEASURES, delta, figureText, fixed, isNum, modelName, plural, specialistName } from './format.js';
 import { daysFrom, page } from './index.js';
@@ -207,8 +208,10 @@ export function addComparison(ctx) {
     currentNode.textContent = state.specialist
       ? `${specialistName(state.specialist)} runs ${now.model ? modelName(now.model) : 'its alias’s model'} at ${now.effort ? `${now.effort} effort` : 'the default effort'} now.`
       : '';
+    // An admin is also offered aliases on other providers, as @alias, which no model id can be.
     const options = state.variable === 'model'
-      ? (now.models || []).filter((id) => id !== now.model).map((id) => [id, modelName(id)])
+      ? [...(now.models || []).filter((id) => id !== now.model).map((id) => [id, modelName(id)]),
+        ...(now.aliases || []).map((item) => [`@${item.alias}`, `${modelName(item.model)} on ${kindLabel(item.provider)} (${item.alias})`])]
       : (choices.efforts || []).filter((id) => id !== now.effort).map((id) => [id, `${id} effort`]);
     state.variant = '';
     valueHolder.replaceChildren(select({ label: 'Change it to', visibleLabel: true, value: '', options: [['', 'Choose'], ...options], onChange: (value) => { state.variant = value; ready(); } }));
@@ -230,7 +233,9 @@ export function addComparison(ctx) {
     start.disabled = true;
     status.textContent = '';
     try {
-      await ctx.post(`/api/teams/${encodeURIComponent(ctx.team.id)}/insights/models/experiments`, { ...state });
+      const { variant, ...rest } = state;
+      const body = variant.startsWith('@') ? { ...rest, alias: variant.slice(1) } : { ...state };
+      await ctx.post(`/api/teams/${encodeURIComponent(ctx.team.id)}/insights/models/experiments`, body);
       await ctx.setQuery({});
     } catch (err) {
       status.textContent = failedWords('start', err);

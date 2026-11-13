@@ -823,6 +823,51 @@ def test_a_comparison_job_bundles_its_overrides_and_opens_its_run_in_arm_mode(sq
     assert "ARMATURE_AGENT_OVERRIDES" not in spawned[1]["env"]
 
 
+def _gateway(engine, keyring, clock, world, *, auth="bearer", saved_by=None):
+    from armature.server import audit
+    from armature.server.db.schema import providers
+    provider = new_id()
+    with engine.begin() as conn:
+        conn.execute(insert(providers).values(
+            id=provider, team_id=world["team"], kind="anthropic", aliases={"fast": "gateway-model"},
+            config={"api_base": "https://gw.example.com", "auth": auth, "credential_secret": "GW_TOKEN",
+                    "prices": {"fast": {"input": 1, "output": 4}}}, created_at=clock(), updated_at=clock()))
+        audit.record(conn, action="provider.create", actor_id=saved_by, target_kind="provider", target_id=provider)
+    _secret(engine, keyring, "GW_TOKEN", "gw-token", team_id=world["team"])
+
+
+GATEWAY_ENV = {"ANTHROPIC_BASE_URL": "https://gw.example.com", "ANTHROPIC_DEFAULT_HAIKU_MODEL": "gateway-model",
+               "ANTHROPIC_DEFAULT_SONNET_MODEL": "gateway-model", "ANTHROPIC_DEFAULT_OPUS_MODEL": "gateway-model",
+               "ANTHROPIC_SMALL_FAST_MODEL": "gateway-model", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+
+
+@pytest.mark.parametrize("auth, key", [("bearer", "ANTHROPIC_AUTH_TOKEN"), ("x-api-key", "ANTHROPIC_API_KEY")])
+def test_a_comparison_arm_on_a_gateway_alias_gets_the_gateway_env_and_prices(sqlite_engine, keyring, clock, world,
+                                                                             tmp_path, spawned, auth, key):
+    _agent_world(sqlite_engine, keyring, clock, world)
+    _gateway(sqlite_engine, keyring, clock, world, auth=auth)
+    arm_id = _arm(sqlite_engine, clock, world, {"review": {"model": "gateway-model", "alias": "fast"}})
+    _job(sqlite_engine, clock, world, version=2, trigger=False, arm_id=arm_id,
+         concurrency_key=f"acme/app#7#arm:{arm_id}")
+    _worker(sqlite_engine, keyring, clock, tmp_path).tick()
+    models = json.loads(spawned[0]["env"]["ARMATURE_AGENT_MODELS"])
+    assert models["review"]["env"] == {"CLAUDE_CODE_OAUTH_TOKEN": "oauth-token"} and "prices" not in models["review"]
+    assert models["fast"] == {"model": "gateway-model", "provider": "anthropic", "alias": "fast",
+                              "env": {**GATEWAY_ENV, key: "gw-token"}, "prices": {"input": 1, "output": 4}}
+    assert not {"CLAUDE_CODE_USE_BEDROCK", "AWS_BEARER_TOKEN_BEDROCK"} & set(models["fast"]["env"])
+
+
+def test_a_gateway_a_non_admin_saved_runs_no_agent_step(sqlite_engine, keyring, clock, world, tmp_path, spawned):
+    _agent_world(sqlite_engine, keyring, clock, world)
+    lead = add_user(sqlite_engine, keyring, clock, "gateway-lead")[0]
+    _gateway(sqlite_engine, keyring, clock, world, saved_by=lead)
+    arm_id = _arm(sqlite_engine, clock, world, {"review": {"alias": "fast"}})
+    job_id = _job(sqlite_engine, clock, world, version=2, trigger=False, arm_id=arm_id,
+                  concurrency_key=f"acme/app#7#arm:{arm_id}")
+    _worker(sqlite_engine, keyring, clock, tmp_path).tick()
+    assert "admin" in _get(sqlite_engine, job_id).error and spawned == []
+
+
 def test_a_comparison_runs_key_never_supersedes_or_waits_on_its_review(sqlite_engine, keyring, clock, world,
                                                                        tmp_path):
     arm_id = _arm(sqlite_engine, clock, world)

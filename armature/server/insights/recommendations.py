@@ -2,6 +2,9 @@
 workflow the experiment compared: the specialist's ``effort:``, or its ``model:`` alias, adding the alias
 ``review-<specialist>`` to the provider the step's alias resolves from when no alias there names the model yet.
 
+A variant alias on another provider becomes the step's alias as it is, and nothing is added to the baseline's
+provider.
+
 Only an admin may change an ``agent:`` field through the editor. An effort change is narrow, so a team lead who may
 write every review-pass row approves it, and the server saves the one field it builds from the stored
 recommendation with its own admin access. A model change needs an admin.
@@ -52,13 +55,20 @@ def _decide(conn: Connection, recommendation_id: str, **values: Any) -> None:
 
 
 def _alias_for(conn: Connection, access: rbac.Access, team_id: str, workflow: Any, alias: str, model: str,
-               specialist: str, actor_id: str, now: datetime, ip: str | None) -> str:
+               specialist: str, actor_id: str, now: datetime, ip: str | None, variant_alias: str | None = None) -> str:
     """An alias for ``model`` on the provider ``alias`` resolves from for the workflow: one already there, else
-    ``review-<specialist>``, which this adds."""
+    ``review-<specialist>``, which this adds. A variant alias on another provider is the alias itself."""
     found = defs.resolve_alias(conn, alias, team_id, workflow.project_id)
     if found is None:
         raise RecommendationError(409, f"No provider defines the alias {alias} any longer.")
     provider = found[0]
+    if variant_alias is not None:
+        variant = defs.resolve_alias(conn, variant_alias, team_id, workflow.project_id)
+        if variant is None or variant[1] != model:
+            raise RecommendationError(409, f"The alias {variant_alias} no longer names {model}, so this "
+                                           "recommendation no longer applies. Dismiss it.")
+        if variant[0].id != provider.id:
+            return variant_alias
     aliases = dict(provider.aliases or {})
     named = f"review-{specialist}"
     existing = sorted(a for a, m in aliases.items() if m == model)
@@ -113,7 +123,7 @@ def approve(conn: Connection, team_id: str, recommendation_id: str, *, access: r
             field, value = "effort", row.change["effort"]
         else:
             field, value = "model", _alias_for(conn, access, team_id, workflow, agent["model"], row.change["model"],
-                                               specialist, actor_id, now, ip)
+                                               specialist, actor_id, now, ip, experiment.variant.get("alias"))
         try:
             saved, _ = defs.save(conn, defs.WORKFLOW, workflow, access=SERVER if effort else access,
                                  body=defs.set_agent_field(body, specialist, field, value),

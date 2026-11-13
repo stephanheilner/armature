@@ -274,6 +274,27 @@ test('the add comparison form shows the current setting, leaves it out, and star
   assert.deepEqual(posted[0][1], { specialist: 'concurrency', variable: 'model', variant: 'claude-sonnet-4-6' });
 });
 
+test('an admin may compare an alias on another provider, labeled with that provider', async () => {
+  const choices = { specialists: ['concurrency'], efforts: ['high'], defaults: { daily_budget_usd: 25 },
+    current: { concurrency: { alias: 'review', model: 'claude-opus-4-6', effort: 'xhigh', models: ['claude-opus-4-6'],
+      aliases: [{ alias: 'fast', model: 'gateway-model', provider: 'anthropic' }] } } };
+  const posted = [];
+  const ctx = { ...context({ api: async () => choices }), post: async (path, body) => { posted.push([path, body]); return {}; } };
+  const block = models.addComparison(ctx);
+  find(block, (node) => node.attributes?.id === 'in-add-comparison').hidden = true;
+  await buttonsOf(block)[0].listeners.click();
+  const change = (node, value) => { node.value = value; node.listeners.change(); };
+  const selects = tagged(block, 'select');
+  change(selects[0], 'concurrency');
+  change(selects[1], 'model');
+  const valueSelect = tagged(block, 'select').at(-1);
+  const option = tagged(valueSelect, 'option').find((node) => node.attributes.value === '@fast');
+  assert.equal(words(option), 'Gateway Model on Anthropic API (fast)');
+  change(valueSelect, '@fast');
+  await buttonsOf(block).find((node) => words(node) === 'Start comparison').listeners.click();
+  assert.deepEqual(posted[0][1], { specialist: 'concurrency', variable: 'model', alias: 'fast' });
+});
+
 const fixesScreen = await import(new URL('views/insights/fixes.js', STATIC));
 const WAITING = {
   id: 'f1', title: 'Fix: Concurrency in app/src', state: 'waiting', kind: 'check', gate_id: 'g1', nonce: 'n1', may_decide: true,

@@ -12,7 +12,7 @@ from fastapi import APIRouter, Body, Depends, Query, Request
 from fastapi.responses import PlainTextResponse
 from sqlalchemy import Connection, select
 
-from armature.server import defs, rbac, risk
+from armature.server import defs, llm, rbac, risk
 from armature.server.app.deps import Granted, Server, by_team, require, server
 from armature.server.app.http import ApiError, client_ip
 from armature.server.db.schema import (
@@ -414,10 +414,13 @@ def dismiss_recommendation(recommendation_id: str, request: Request, payload: di
     return done
 
 
-def _choices(conn: Connection, team_id: str) -> dict[str, Any]:
+def _choices(conn: Connection, team_id: str, is_admin: bool = False) -> dict[str, Any]:
     """What the Add comparison form offers: each specialist a review-pass runs, with its current setting and the
-    models its provider's aliases name, the efforts, and the defaults a new comparison starts with."""
+    models its provider's aliases name, the efforts, and the defaults a new comparison starts with. An admin is
+    also offered each alias the team can use on another provider."""
     current = {}
+    aliases = llm.team_aliases(conn, team_id) if is_admin else []
+    resolved = {alias: defs.resolve_alias(conn, alias, team_id, None) for alias in aliases}
     for specialist in risk.SPECIALISTS:
         try:
             setting, provider = experiments.current_setting(conn, team_id, None, specialist)
@@ -425,6 +428,11 @@ def _choices(conn: Connection, team_id: str) -> dict[str, Any]:
             continue
         named = sorted(set((provider.aliases or {}).values())) if provider is not None else []
         current[specialist] = {**setting, "models": named}
+        if is_admin:
+            current[specialist]["aliases"] = [
+                {"alias": alias, "model": found[1], "provider": found[0].kind}
+                for alias, found in resolved.items()
+                if found is not None and (provider is None or found[0].id != provider.id)]
     return {"specialists": list(current), "efforts": list(experiments.EFFORTS), "current": current,
             "defaults": {name: default for name, (_, _, default) in experiments.LIMITS.items()},
             "lead_limits": experiments.LEAD_LIMITS}
@@ -436,7 +444,8 @@ def list_experiments(request: Request, granted: Granted = Depends(require(LEAD, 
     with server(request).engine.connect() as conn:
         rows = conn.execute(select(eval_experiments).where(eval_experiments.c.team_id == team_id)
                             .order_by(eval_experiments.c.created_at.desc(), eval_experiments.c.id)).all()
-        return {"experiments": [experiments.public(r) for r in rows], **_choices(conn, team_id)}
+        return {"experiments": [experiments.public(r) for r in rows],
+                **_choices(conn, team_id, granted.access.is_admin)}
 
 
 @router.post(f"{BASE}/models/experiments")

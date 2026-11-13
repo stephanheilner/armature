@@ -894,6 +894,121 @@ def test_a_team_lead_compares_only_models_the_provider_names_and_within_lead_lim
                                                 "sample_rate": 0.9, "max_concurrent_arms": 8}).status_code == 200
 
 
+def _gateway_provider(engine, world):
+    """Another provider of the team, whose alias gw names a model the review's provider doesn't serve."""
+    gateway = new_id()
+    with engine.begin() as conn:
+        conn.execute(insert(providers).values(id=gateway, team_id=world.team, kind="bedrock",
+                                              config={"region": "us-east-1"}, aliases={"gw": "gateway-model"},
+                                              created_at=NOW, updated_at=NOW))
+    return gateway
+
+
+def test_a_variant_alias_on_another_provider_needs_an_admin(sqlite_engine, keyring, clock, world, users):
+    _gateway_provider(sqlite_engine, world)
+    lead = _client(sqlite_engine, keyring, clock, users["lead"])
+    admin = _client(sqlite_engine, keyring, clock, users["admin"])
+    body = {"specialist": "concurrency", "variable": "model", "alias": "gw"}
+    refused = _post(lead, world, "/experiments", body)
+    assert refused.status_code == 403 and "another provider" in refused.json()["error"]
+    for bad in ({**body, "alias": "nope"}, {**body, "alias": "review"}, {**body, "alias": "Not An Alias"}):
+        assert _post(admin, world, "/experiments", bad).status_code == 400, bad
+    created = _post(admin, world, "/experiments", body)
+    assert created.status_code == 200, created.text
+    assert created.json()["experiment"]["variant"] == {"model": "gateway-model", "alias": "gw"}
+    same = _post(lead, world, "/experiments", {"specialist": "security", "variable": "model", "alias": "fast"})
+    assert same.status_code == 200, same.text
+    assert same.json()["experiment"]["variant"] == {"model": "claude-haiku-4-5", "alias": "fast"}
+    shown = admin.client.get(f"/api/teams/{world.team}/insights/models/experiments").json()["current"]
+    assert shown["concurrency"]["aliases"] == [{"alias": "gw", "model": "gateway-model", "provider": "bedrock"}]
+    assert "aliases" not in lead.client.get(f"/api/teams/{world.team}/insights/models/experiments").json()[
+        "current"]["concurrency"]
+
+
+def _project_provider(engine, team, project, aliases, **config):
+    with engine.begin() as conn:
+        conn.execute(insert(providers).values(id=new_id(), team_id=team, project_id=project, kind="bedrock",
+                                              config={"region": "us-east-1", **config}, aliases=aliases,
+                                              created_at=NOW, updated_at=NOW))
+
+
+def test_a_variant_alias_resolves_in_each_review_pass_project(sqlite_engine, keyring, clock, world, users):
+    _project_provider(sqlite_engine, world.team, world.project, {"review": OPUS, "quick": SONNET})
+    lead = _client(sqlite_engine, keyring, clock, users["lead"])
+    same = _post(lead, world, "/experiments", {"specialist": "concurrency", "variable": "model", "alias": "quick"})
+    assert same.status_code == 200, same.text
+    assert same.json()["experiment"]["variant"] == {"model": SONNET, "alias": "quick"}
+    _gateway_provider(sqlite_engine, world)
+    other, _ = _second_project(sqlite_engine, world)
+    _project_provider(sqlite_engine, world.team, other, {"gw": "other-model"})
+    admin = _client(sqlite_engine, keyring, clock, users["admin"])
+    split = _post(admin, world, "/experiments", {"specialist": "security", "variable": "model", "alias": "gw"})
+    assert split.status_code == 400 and "another project" in split.json()["error"]
+
+
+def test_a_gateway_alias_needs_a_price_before_it_is_compared(sqlite_engine, keyring, clock, world, users):
+    with sqlite_engine.begin() as conn:
+        conn.execute(insert(providers).values(id=new_id(), team_id=world.team, kind="openai-compatible",
+                                              config={"api_base": "https://gw.example.com"},
+                                              aliases={"gw": "gateway-model", "priced": "priced-model"},
+                                              created_at=NOW, updated_at=NOW))
+    admin = _client(sqlite_engine, keyring, clock, users["admin"])
+    unpriced = _post(admin, world, "/experiments", {"specialist": "concurrency", "variable": "model", "alias": "gw"})
+    assert unpriced.status_code == 400
+    assert unpriced.json()["error"] == "Set a price for gw on its provider first, so its cost can be compared."
+    with sqlite_engine.begin() as conn:
+        conn.execute(update(providers).where(providers.c.kind == "openai-compatible").values(
+            config={"api_base": "https://gw.example.com", "prices": {"gw": {"input": 1, "output": 4}}}))
+    priced = _post(admin, world, "/experiments", {"specialist": "concurrency", "variable": "model", "alias": "gw"})
+    assert priced.status_code == 200, priced.text
+
+
+def test_the_same_model_on_another_provider_is_named_by_alias(sqlite_engine, world):
+    with sqlite_engine.begin() as conn:
+        conn.execute(insert(providers).values(id=new_id(), team_id=world.team, kind="bedrock",
+                                              config={"region": "us-east-1"}, aliases={"mirror": OPUS},
+                                              created_at=NOW, updated_at=NOW))
+    experiment = _experiment(sqlite_engine, world, variable="model", alias="mirror")
+    assert scoring.question(experiment) == "Concurrency on Claude Opus 4.6 (mirror) instead of Claude Opus 4.6 (review)"
+    assert scoring.change(experiment) == {"specialist": "concurrency", "model": OPUS, "alias": "mirror"}
+
+
+def test_a_variant_alias_on_another_provider_runs_its_arm_on_that_alias(sqlite_engine, world):
+    _gateway_provider(sqlite_engine, world)
+    experiment = _experiment(sqlite_engine, world, variable="model", alias="gw")
+    risk = {"level": "medium", "head": HEAD}
+    assert experiments.overrides(experiment, "variant", OPUS, risk)["concurrency"] == {
+        "model": "gateway-model", "alias": "gw"}
+    assert experiments.overrides(experiment, "control", OPUS, risk)["concurrency"] == {"model": OPUS}
+
+
+def test_approving_a_variant_on_another_provider_switches_to_its_alias(sqlite_engine, keyring, clock, world, users):
+    _gateway_provider(sqlite_engine, world)
+    experiment = _experiment(sqlite_engine, world, variable="model", alias="gw")
+    rec_id = _recommendation(sqlite_engine, world, experiment, scoring.change(experiment))
+    admin = _client(sqlite_engine, keyring, clock, users["admin"])
+    response = _post(admin, world, f"/recommendations/{rec_id}/approve")
+    assert response.status_code == 200, response.text
+    assert response.json()["applied"][0]["after"] == {"model": "gw", "effort": None}
+    _, body = _body(sqlite_engine, world)
+    assert experiments.agent_stage(body, "concurrency")["model"] == "gw"
+    with sqlite_engine.connect() as conn:
+        assert conn.execute(select(providers.c.aliases).where(providers.c.kind == "anthropic")).scalar() == {
+            "review": OPUS, "fast": "claude-haiku-4-5"}
+        assert conn.execute(select(audit).where(audit.c.action == "provider.update")).first() is None
+
+
+def test_a_variant_alias_that_names_another_model_since_is_not_applied(sqlite_engine, keyring, clock, world, users):
+    gateway = _gateway_provider(sqlite_engine, world)
+    experiment = _experiment(sqlite_engine, world, variable="model", alias="gw")
+    rec_id = _recommendation(sqlite_engine, world, experiment, scoring.change(experiment))
+    with sqlite_engine.begin() as conn:
+        conn.execute(update(providers).where(providers.c.id == gateway).values(aliases={"gw": "newer-model"}))
+    response = _post(_client(sqlite_engine, keyring, clock, users["admin"]), world,
+                     f"/recommendations/{rec_id}/approve")
+    assert response.status_code == 409 and _body(sqlite_engine, world)[0] == 1
+
+
 def test_the_models_screen_and_a_comparisons_detail(sqlite_engine, keyring, clock, world, users):
     experiment = _experiment(sqlite_engine, world, min_prs=5)
     _scored(sqlite_engine, world, experiment, range(1, 6))

@@ -77,8 +77,12 @@ def sides(experiment: Any) -> tuple[str, str]:
     """How a sentence names the variant and the setting it is compared with."""
     if experiment.variable == "effort":
         return f"at {experiment.variant['effort']} effort", _effort(experiment.baseline.get("effort"))
-    return (f"on {model_name(experiment.variant['model'])}",
-            model_name(experiment.baseline.get("model") or experiment.baseline.get("alias")))
+    variant, current = experiment.variant, experiment.baseline
+    if variant.get("alias") and variant["model"] == current.get("model"):
+        # The same model on two providers, told apart by alias.
+        name = model_name(variant["model"])
+        return f"on {name} ({variant['alias']})", f"{name} ({current.get('alias')})"
+    return f"on {model_name(variant['model'])}", model_name(current.get("model") or current.get("alias"))
 
 
 def question(experiment: Any) -> str:
@@ -260,7 +264,9 @@ def verdict(experiment: Any, labels: dict[str, dict[str, Any]] | None,
 
 
 def change(experiment: Any) -> dict[str, Any]:
-    return {"specialist": experiment.specialist, experiment.variable: experiment.variant[experiment.variable]}
+    alias = experiment.variant.get("alias")
+    return {"specialist": experiment.specialist, experiment.variable: experiment.variant[experiment.variable],
+            **({"alias": alias} if alias else {})}
 
 
 def sentence(experiment: Any, computed: dict[str, Any], kind: str) -> str:

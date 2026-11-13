@@ -539,6 +539,10 @@ test('comparisons and recommendations read as settings, not ids', async () => {
   assert.equal(words.changeWords({ specialist: 'concurrency', effort: 'high' }, { effort: 'xhigh' }), 'Concurrency: effort from xhigh to high');
   assert.equal(words.changeWords({ specialist: 'concurrency', effort: 'high' }), 'Concurrency: effort from the default to high');
   assert.equal(words.changeWords({ specialist: 'simplicity', model: 'claude-sonnet-4-6' }, { model: 'claude-opus-4-6' }), 'Simplicity: model from Claude Opus 4.6 to Claude Sonnet 4.6');
+  const mirrored = { specialist: 'ui', variable: 'model', variant: { model: 'claude-opus-4-6', alias: 'mirror' }, baseline: { model: 'claude-opus-4-6', alias: 'review' } };
+  assert.equal(words.comparisonQuestion(mirrored), 'UI on Claude Opus 4.6 (mirror) instead of Claude Opus 4.6 (review)');
+  assert.equal(words.changeWords({ specialist: 'ui', model: 'claude-opus-4-6', alias: 'mirror' }, mirrored.baseline), 'UI: model from Claude Opus 4.6 (review) to Claude Opus 4.6 (mirror)');
+  assert.equal(words.changeWords({ specialist: 'ui', model: 'claude-sonnet-4-6', alias: 'fast' }, mirrored.baseline), 'UI: model from Claude Opus 4.6 to Claude Sonnet 4.6');
   const sentence = 'Over 40 pull requests, concurrency at high effort found everything xhigh found at 60% of the cost.';
   const base = { scope, spend_usd: { value: 50, previous: 50 }, comparisons: [{}] };
   assert.equal(words.modelsAnswer({ ...base, recommendations: [{ sentence }] }), `Reviews cost $50.00. ${sentence.replace(/^o/, 'O')}`);

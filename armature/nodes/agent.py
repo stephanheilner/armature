@@ -27,7 +27,7 @@ from urllib.parse import urlsplit
 
 from jinja2 import ChainableUndefined
 
-from armature.events.claude_stream import ClaudeStreamParser
+from armature.events.claude_stream import ClaudeStreamParser, session_cost
 from armature.nodes.harness import (
     AGENT_DIR_ENV,
     AGENT_USER_ENV,
@@ -115,6 +115,14 @@ def model_env(alias: str, harness: Harness) -> tuple[str, dict[str, str], str | 
         return (str(found["model"]), {str(k): str(v) for k, v in (found.get("env") or {}).items()},
                 provider if isinstance(provider, str) else None, str(found.get("alias") or alias))
     return alias, {name: os.environ[name] for name in harness.credentials if name in os.environ}, None, alias
+
+
+def model_prices(alias: str, model: str) -> dict[str, Any] | None:
+    """The provider's prices for ``alias`` from the run's bundle, when the session runs the model the alias names."""
+    raw = os.environ.get(MODELS_ENV)
+    found = json.loads(raw).get(alias) if raw else None
+    prices = found.get("prices") if isinstance(found, dict) and found.get("model") == model else None
+    return prices if isinstance(prices, dict) else None
 
 
 def stage_override(stage_id: str) -> dict[str, Any]:
@@ -671,6 +679,7 @@ class AgentNode:
         self.sessions = 0
         self.model = ""
         self._cost_fields: dict[str, Any] = {}
+        self._prices: dict[str, Any] | None = None
         self.session_id: str | None = None
         self._base: str | None = None
         self._start: str | None = None
@@ -715,6 +724,7 @@ class AgentNode:
             self.model = override["model"]
         effort = override.get("effort", agent.effort)
         self._cost_fields = {"requested_effort": effort, "provider": provider, "alias": alias}
+        self._prices = model_prices(alias, self.model)
         prompt = _render(agent.prompt, context)
         if not all(CONTEXT_FILE_NAME.fullmatch(name) for name in agent.context_files):
             raise AgentError("A context file name is not valid.")
@@ -891,8 +901,8 @@ class AgentNode:
 
     async def _session(self, harness: Harness, launch: Launch, env: dict[str, str], cwd: Path, prompt: str) -> str:
         self.sessions += 1
-        parser = ClaudeStreamParser(self._emitter, self._step_id, self._fields,
-                                    cost_fields=self._cost_fields) if self._emitter else None
+        parser = ClaudeStreamParser(self._emitter, self._step_id, self._fields, cost_fields=self._cost_fields,
+                                    prices=self._prices, priced_model=self.model) if self._emitter else None
         # Unnamed files, since Claude Code drops output still unwritten to a full pipe when it exits.
         out, err = tempfile.TemporaryFile(), tempfile.TemporaryFile()
         try:
@@ -970,7 +980,7 @@ class AgentNode:
             tail = errors.decode(errors="replace").strip()[-ERROR_TAIL:]
             raise AgentError(f"The agent session exited {proc.returncode} without a result."
                              + (f"\n{tail}" if tail else ""))
-        self.total_cost_usd += float(final.get("total_cost_usd") or 0.0)
+        self.total_cost_usd += session_cost(final, self._prices, self.model)
         self.session_id = final.get("session_id") or self.session_id
         if final.get("is_error") or final.get("subtype") != "success":
             raise AgentError(f"The agent session failed ({final.get('subtype')}): "

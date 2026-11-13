@@ -325,16 +325,26 @@ export function settingWords(variable, value) {
   return value ? `${value} effort` : 'the default effort';
 }
 
+// The same model on two providers is told apart by alias: "Gateway Model (fast)".
+const sameModel = (variant, baseline) => Boolean(variant?.alias && variant.model && variant.model === baseline?.model);
+const aliasedName = (model, alias) => `${modelName(model)} (${alias})`;
+
 // "Concurrency at high effort instead of xhigh effort", or "Simplicity on Claude Sonnet 4.6 instead of Claude Opus 4.6".
 export function comparisonQuestion(row) {
   const key = row.variable === 'model' ? 'model' : 'effort';
   const joiner = key === 'model' ? 'on' : 'at';
+  if (key === 'model' && sameModel(row.variant, row.baseline)) {
+    return `${specialistName(row.specialist)} on ${aliasedName(row.variant.model, row.variant.alias)} instead of ${aliasedName(row.baseline.model, row.baseline.alias)}`;
+  }
   return `${specialistName(row.specialist)} ${joiner} ${settingWords(key, row.variant?.[key])} instead of ${settingWords(key, row.baseline?.[key])}`;
 }
 
 // The exact change a recommendation applies: "Concurrency: effort from the default to high".
 export function changeWords(change, baseline = {}) {
   const key = change?.model ? 'model' : 'effort';
+  if (key === 'model' && sameModel(change, baseline)) {
+    return `${specialistName(change.specialist)}: model from ${aliasedName(baseline.model, baseline.alias)} to ${aliasedName(change.model, change.alias)}`;
+  }
   const from = key === 'model' ? modelName(baseline?.model) : baseline?.effort || 'the default';
   const to = key === 'model' ? modelName(change.model) : change?.effort;
   return `${specialistName(change?.specialist)}: ${key} from ${from} to ${to}`;

@@ -510,15 +510,22 @@ def _without_front_matter(body: str) -> str:
     return body[match.end():].lstrip("\n") if match else body
 
 
-def _provider_env(row: Any, credential: str | None) -> dict[str, str]:
+def _provider_env(row: Any, credential: str | None, model: str) -> dict[str, str]:
+    config = row.config or {}
     if row.kind == "claude-subscription" and credential:
         return {"CLAUDE_CODE_OAUTH_TOKEN": credential}
+    if row.kind == "anthropic" and credential and config.get("api_base"):
+        # The gateway serves only the models its aliases name, so Claude Code's own model choices are this one too.
+        key = "ANTHROPIC_AUTH_TOKEN" if config.get("auth") == "bearer" else "ANTHROPIC_API_KEY"
+        return {"ANTHROPIC_BASE_URL": config["api_base"], key: credential, "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": model, "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
+                "ANTHROPIC_SMALL_FAST_MODEL": model, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
     if row.kind == "anthropic" and credential:
         return {"ANTHROPIC_API_KEY": credential}
     if row.kind == "bedrock":
         if credential:
             return llm.bedrock_env(row, credential)
-        region = (row.config or {}).get("region")
+        region = config.get("region")
         return {"CLAUDE_CODE_USE_BEDROCK": "1", **({"AWS_REGION": region} if region else {})}
     if row.kind == "openai-compatible" and credential:
         return {"OPENAI_API_KEY": credential}
@@ -538,8 +545,13 @@ def agent_models(conn: Connection, keyring: Keyring, team_id: str, project_id: s
             raise JobError(f"The credential secret of the provider for {alias} is not set.")
         if not instance and defs.credential_team(row) is None and (row.config or {}).get("credential_secret"):
             raise JobError(f"The provider for {alias} uses a secret for all teams, and a team runner can't receive one.")
+        if row.kind == "anthropic" and (row.config or {}).get("api_base") and not llm.saved_by_admin(conn, row):
+            raise JobError(f"The provider for {alias} has an api_base, which works only when an admin saved it.")
         models[alias] = {"model": model, "provider": row.kind, "alias": alias,
-                         "env": _provider_env(row, defs.provider_credential(conn, keyring, row))}
+                         "env": _provider_env(row, defs.provider_credential(conn, keyring, row), model)}
+        prices = ((row.config or {}).get("prices") or {}).get(alias)
+        if prices:
+            models[alias]["prices"] = prices
     return {MODELS_ENV: json.dumps(models)} if models else {}
 
 
