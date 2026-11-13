@@ -9,6 +9,7 @@ import time
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from urllib.parse import unquote
 
 import pytest
 from sqlalchemy import insert, select
@@ -41,7 +42,14 @@ from armature.server.db.schema import (
     settings,
     tool_calls,
 )
-from armature.server.insights import attribution, jobs, metrics, people_admin, taxonomy
+from armature.server.insights import (
+    attribution,
+    jobs,
+    labeling,
+    metrics,
+    people_admin,
+    taxonomy,
+)
 from tests.server.app_support import (
     Clock,
     add_membership,
@@ -188,9 +196,12 @@ def world(sqlite_engine):
     b.review(p1, bob, "approved", "h1b", at(11, 2, 12))
     root = b.comment(p1, bob, "app/src/Main.kt", at(11, 1, 23, 30), review_id=first, head="h1a")
     reply = b.comment(p1, bob, "app/src/Main.kt", at(11, 1, 23, 45), review_id=first, reply_to=1, head="h1a")
-    b.label(metrics.COMMENT_KIND, reply, "nit")
+    b.label(metrics.COMMENT_KIND, reply, "nit", labeling.COMMENT_VERSION)
+    b.label(metrics.COMMENT_KIND, reply, "conventions")
     b.comment(p1, alice, "app/src/Main.kt", at(11, 2, 1), reply_to=1, head="h1a")
-    b.label(metrics.COMMENT_KIND, root, metrics.SUBSTANTIVE)
+    # Phase 3c files two labels on each comment: substantive or not, and its category.
+    b.label(metrics.COMMENT_KIND, root, metrics.SUBSTANTIVE, labeling.COMMENT_VERSION)
+    b.label(metrics.COMMENT_KIND, root, "concurrency")
     b.label(metrics.CHANGE_KIND, p1, "enhancement")
     b.push(p1, "h1a", at(11, 1, 13), "rebase")
     b.push(p1, "h1b", at(11, 2, 3), "fix_after_review")
@@ -476,8 +487,8 @@ def member(sqlite_engine, keyring, clock, users):
     return _client(sqlite_engine, keyring, clock, users["member"])
 
 
-def _get(who, world, path, **params):
-    return who.client.get(f"/api/teams/{world.team}/insights{path}", params=params)
+def _get(who, world, route, /, **params):
+    return who.client.get(f"/api/teams/{world.team}/insights{route}", params=params)
 
 
 def test_the_overview_route_answers_with_metrics_attention_and_people_for_leads(lead, member, world):
@@ -1007,13 +1018,23 @@ def test_the_heavy_screens_answer_quickly_at_ninety_days(sqlite_engine):
     team_id, folks = _busy_team(sqlite_engine)
     timings = {}
     with sqlite_engine.connect() as conn:
+        repo = conn.execute(select(gh_repos.c.id).where(gh_repos.c.team_id == team_id,
+                                                        gh_repos.c.full_name == "acme/one")).scalar()
         for name, compute in (
                 ("overview", lambda: metrics.overview(conn, team_id, NOW, 90, None, with_people=True)),
                 ("people", lambda: metrics.people_view(conn, team_id, NOW, 90, None, "review")),
-                ("person", lambda: metrics.person_view(conn, team_id, NOW, 90, folks[3].id))):
-            started = time.perf_counter()
+                ("person", lambda: metrics.person_view(conn, team_id, NOW, 90, folks[3].id)),
+                ("prs", lambda: metrics.pr_list(conn, team_id, NOW, 90, repo_id=repo, stage="in_review",
+                                                push_class=None, category="correctness", person_id=None,
+                                                with_people=True)),
+                ("file", lambda: metrics.file_view(conn, team_id, NOW, 90, repo, "src/m0/F0.kt", with_people=True)),
+                ("specialist", lambda: metrics.specialist_view(conn, team_id, NOW, 90, "s1", with_people=True)),
+                ("pr", lambda: metrics.pr_detail(conn, team_id, metrics.pr_id_by_number(conn, team_id, repo, 1),
+                                                 NOW))):
+            # CPU time, so other work on the machine can't fail it but a slower measure still does.
+            started = time.process_time()
             answer = compute()
-            timings[name] = time.perf_counter() - started
+            timings[name] = time.process_time() - started
             assert answer
     assert all(seconds < 2.0 for seconds in timings.values()), timings
 
@@ -1117,3 +1138,171 @@ def test_a_merge_into_a_bot_or_out_of_armature_is_refused(lead, world, sqlite_en
                             headers=lead.headers).status_code == 409
     with sqlite_engine.connect() as conn:
         assert len(conn.execute(select(people).where(people.c.id.in_([world.erin.id, world.arm.id]))).all()) == 2
+
+
+# 3a.2: drill-down
+
+
+def test_a_pull_request_by_repo_and_number(lead, world):
+    by_number = _get(lead, world, f"/repos/{world.app}/prs/1")
+    assert by_number.status_code == 200 and by_number.json() == _get(lead, world, f"/prs/{world.p1}").json()
+    assert _get(lead, world, f"/repos/{world.lib}/prs/1").json()["pr"]["id"] == world.p4
+    assert _get(lead, world, f"/repos/{world.app}/prs/999").status_code == 404
+    assert _get(lead, world, f"/repos/{world.o_repo}/prs/1").status_code == 404
+    assert _get(lead, world, f"/repos/{world.app}/prs/one").status_code == 400
+
+
+def _login(engine, world, person, login, seen):
+    with engine.begin() as conn:
+        conn.execute(insert(person_identities).values(id=new_id(), team_id=world.team, person_id=person.id,
+                                                      kind="github_login", value=login, verified=True,
+                                                      first_seen=seen, last_seen=seen))
+
+
+def test_a_person_by_login_follows_the_newest_owner_and_the_same_gate(lead, member, world, sqlite_engine):
+    _login(sqlite_engine, world, world.alice, "alice", NOW)
+    _login(sqlite_engine, world, world.bob, "bob", NOW)
+    _login(sqlite_engine, world, world.dave, "dave-old", at(1, 1))
+    found = _get(lead, world, "/people/by-login/Bob")
+    assert found.status_code == 200 and found.json()["person"]["id"] == world.bob.id
+    assert _get(lead, world, "/people/by-login/dave-old").json()["person"]["id"] == world.dave.id
+    assert _get(lead, world, "/people/by-login/nobody").status_code == 404
+    assert _get(member, world, "/people/by-login/bob").json()["person"]["name"] == "Bob"
+    # The lead's cached answer for Alice never reaches the contributor.
+    assert _get(member, world, "/people/by-login/alice").status_code == 403
+    assert _get(member, world, "/people/by-login/nobody").status_code == 403
+
+
+def test_a_files_detail_links_to_github_and_counts_by_week(lead, member, world, sqlite_engine):
+    with sqlite_engine.begin() as conn:
+        conn.execute(gh_pull_requests.update().where(gh_pull_requests.c.id == world.p2).values(base_ref="main"))
+    body = _get(lead, world, f"/repos/{world.app}/files", path="app/src/Main.kt").json()
+    assert body["url"] == "https://github.com/acme/app/blob/main/app/src/Main.kt"
+    assert body["findings"] == {"value": 3, "previous": 1}
+    assert len(body["weekly"]["weeks"]) == 12 and sum(body["weekly"]["findings"]) == 4
+    assert [(p["number"], p["author"]) for p in body["prs"]] == [(1, "Alice"), (5, "Alice")]
+    assert "author" not in _get(member, world, f"/repos/{world.app}/files", path="app/src/Main.kt").json()["prs"][0]
+    assert _get(lead, world, f"/repos/{world.app}/files").status_code == 400
+    assert _get(lead, world, f"/repos/{world.o_repo}/files", path="a.kt").status_code == 404
+
+
+def test_the_pull_request_list_for_each_drill_down(lead, member, world):
+    def numbers(**params):
+        return [p["number"] for p in _get(lead, world, "/prs", repo=world.app, **params).json()["prs"]]
+
+    rows = _get(lead, world, "/prs", repo=world.app, stage="waiting_first_review").json()["prs"]
+    assert [(p["number"], p["stage_hours"]) for p in rows] == [(3, 96.0), (11, 24.0), (1, 12.0), (2, 6.0),
+                                                              (10, 6.0)]
+    assert numbers(stage="blocked")[0] == 1
+    assert numbers(push_class="rebase") == [1] and numbers(push_class="unclassified") == [2]
+    assert numbers(category="performance") == [2]
+    assert numbers(person=world.bob.id) == [2]
+    recent = _get(lead, world, "/prs", repo=world.app).json()["prs"]
+    stamps = [p["merged_at"] or p["created_at"] for p in recent]
+    assert stamps == sorted(stamps, reverse=True)
+    assert _get(member, world, "/prs", person=world.bob.id).status_code == 403
+    assert "author" not in _get(member, world, "/prs", stage="in_review").json()["prs"][0]
+    assert _get(lead, world, "/prs", stage="lunch").status_code == 400
+    assert _get(lead, world, "/prs", category="nope").status_code == 400
+
+
+def test_a_specialists_last_dropped_flags(lead, member, world):
+    body = _get(lead, world, "/findings/specialists/security").json()
+    assert (body["raised"], body["dropped"]) == (2, 2)
+    assert [(f["pr"]["number"], f["path"], f["line"]) for f in body["flags"]] == [(2, "app/src/Net.kt", 7),
+                                                                                  (1, "app/src/Net.kt", 7)]
+    assert body["flags"][0]["url"] == "https://github.com/acme/app/blob/h2a/app/src/Net.kt#L7"
+    assert "author" not in _get(member, world, "/findings/specialists/security").json()["flags"][0]["pr"]
+    assert _get(lead, world, "/findings/specialists/correctness").json()["flags"] == []
+
+
+def test_findings_name_each_repos_top_category_and_repos_their_tracking_time(lead, world):
+    assert _get(lead, world, "/findings").json()["top_by_repo"] == [
+        {"repo_id": world.app, "repo": "acme/app", "category": "concurrency", "count": 2},
+        {"repo_id": world.lib, "repo": "acme/lib", "category": "correctness", "count": 1}]
+    assert {r["tracked_at"] for r in _get(lead, world, "/repos").json()["repos"]} == {NOW.isoformat()}
+
+
+def test_a_merge_needs_a_step_up(world, sqlite_engine, keyring, clock, users):
+    stale = _client(sqlite_engine, keyring, clock, users["lead"], step_up=False)
+    refused = stale.client.post(f"/api/teams/{world.team}/insights/people/{world.erin.id}/merge",
+                                json={"into": world.dave.id}, headers=stale.headers)
+    assert refused.status_code == 403 and refused.json()["error"] == "step_up_required"
+
+
+@pytest.mark.parametrize("path", ["../../evil/repo/x.kt", "a/%2e%2e/%2E./b.kt", "dir/./file?x=1#frag name.kt",
+                                  "/leading//double.kt"])
+def test_a_line_link_stays_inside_its_repository(path):
+    url = metrics.line_url("https://github.com", "acme/app", "abc", path, 3)
+    assert url.startswith("https://github.com/acme/app/blob/abc/") and url.endswith("#L3")
+    tail = url[len("https://github.com/acme/app/blob/abc/"):-len("#L3")]
+    assert not {"..", ".", ""} & {unquote(part) for part in tail.split("/")}
+    assert "?" not in tail and "#" not in tail and " " not in tail
+
+
+def test_line_links_encode_like_encode_uri_component():
+    assert metrics.line_url("https://github.com", "acme/app", "abc", "dir/./file?x=1#frag name.kt", None) == \
+        "https://github.com/acme/app/blob/abc/dir/file%3Fx%3D1%23frag%20name.kt"
+
+
+def test_substantive_comments_read_only_the_comment_labels(sqlite_engine, world):
+    # Bob's two comments carry a category label too. Counting those would read "concurrency" as not substantive.
+    team = _team(sqlite_engine, world)
+    assert metrics.person_measures(team, W30, world.bob.id, set())["review"]["substantive_comments"] == 1
+    late = world.b.comment(world.p4, world.bob, "lib/core/Parse.kt", at(11, 8, 16))
+    world.b.label(metrics.COMMENT_KIND, late, "correctness")
+    team = _team(sqlite_engine, world)
+    assert metrics.person_measures(team, W30, world.bob.id, set())["review"]["substantive_comments"] is None
+    # A comment whose text couldn't be read is labeled for good, and never counts as substantive.
+    world.b.label(metrics.COMMENT_KIND, late, "unavailable", labeling.COMMENT_VERSION)
+    team = _team(sqlite_engine, world)
+    assert metrics.person_measures(team, W30, world.bob.id, set())["review"]["substantive_comments"] == 1
+
+
+# 3a.3: logins
+
+
+def test_every_person_reference_carries_the_newest_login(lead, member, world, sqlite_engine):
+    _login(sqlite_engine, world, world.bob, "bob-old", at(9, 1))
+    _login(sqlite_engine, world, world.bob, "bob-new", NOW)
+    _login(sqlite_engine, world, world.alice, "alice", NOW)
+    _login(sqlite_engine, world, world.carol, "carol", NOW)
+    people_rows = {r["id"]: r["login"] for r in _get(lead, world, "/people").json()["rows"]}
+    assert (people_rows[world.bob.id], people_rows[world.alice.id], people_rows[world.dave.id]) == (
+        "bob-new", "alice", None)
+    overview = _get(lead, world, "/overview").json()
+    assert {r["id"]: r["login"] for r in overview["people"]}[world.bob.id] == "bob-new"
+    assert next(i for i in overview["attention"] if i["kind"] == "waiting_on_review")["login"] == "carol"
+    assert _get(lead, world, f"/people/{world.bob.id}").json()["person"]["login"] == "bob-new"
+    detail = _get(lead, world, f"/prs/{world.p1}").json()
+    assert detail["pr"]["author_login"] == "alice"
+    assert {r["reviewer_login"] for round_ in detail["rounds"] for r in round_["reviews"]
+            if r["reviewer_id"] == world.bob.id} == {"bob-new"}
+    assert _get(lead, world, "/prs", person=world.bob.id).json()["prs"][0]["author_login"] == "bob-new"
+    files = _get(lead, world, f"/repos/{world.app}/files", path="app/src/Main.kt").json()
+    assert files["prs"][0]["author_login"] == "alice"
+    hidden = _get(member, world, "/prs", stage="in_review").json()["prs"][0]
+    assert "author_login" not in hidden and "author" not in hidden
+    assert "login" not in json.dumps(_get(member, world, "/overview").json()["attention"])
+
+
+# 3a.4: Armature's comments under a person's login
+
+
+def test_armatures_review_comments_never_count_for_the_person_it_posts_as(sqlite_engine, world):
+    # Armature posts through Erin's gh CLI login: its review is Armature's, its comments carry Erin's identity.
+    posted = world.b.review(world.p2, world.arm, "commented", "h2b", at(11, 5, 19), actor_source="armature")
+    for minute in (0, 5):
+        world.b.comment(world.p2, world.erin, "app/src/Net.kt", at(11, 5, 18, minute), review_id=posted)
+    own = world.b.review(world.p2, world.erin, "commented", "h2b", at(11, 5, 21))
+    mine = world.b.comment(world.p2, world.erin, "app/src/Net.kt", at(11, 5, 20), review_id=own)
+    world.b.label(metrics.COMMENT_KIND, mine, metrics.SUBSTANTIVE, labeling.COMMENT_VERSION)
+    team = _team(sqlite_engine, world)
+    assert [c.id for _, c in team.comments_by[world.erin.id]] == [mine]
+    review = metrics.person_measures(team, W30, world.erin.id, set())["review"]
+    # Erin's own comment is labeled, so Armature's unlabeled ones can't hold the count at null.
+    assert review["substantive_comments"] == 1
+    # Her review of P2 took the hour from her comment to submitting it, plus 0.03 for P4.
+    assert review["review_hours"] == 1.03
+    net = next(r for r in metrics.hotspots(team, W30) if r["path"] == "app/src/Net.kt")
+    assert net["findings"] == 3

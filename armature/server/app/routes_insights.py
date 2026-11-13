@@ -22,6 +22,8 @@ router = APIRouter()
 BASE = "/api/teams/{team_id}/insights"
 LEAD = "team_lead"
 NAME_MAX = 64
+LOGIN_MAX = 191
+PATH_MAX = 1024
 CACHE_TTL_S = 300.0
 CACHE_SIZE = 256
 
@@ -168,19 +170,35 @@ def get_people(request: Request, days: str = Query("30", max_length=3), repo: st
         conn, team_id, srv.now(), chosen, repo_id, view))
 
 
-@router.get(BASE + "/people/{person_id}")
-def get_person(person_id: str, request: Request, days: str = Query("30", max_length=3),
-               granted: Granted = Depends(require("viewer", by_team()))) -> dict[str, Any]:
-    srv, team_id, chosen = server(request), granted.target.team_id, _days(days)
+def _person_page(srv: Server, granted: Granted, person_id: str | None, chosen: int) -> dict[str, Any]:
+    team_id = granted.target.team_id
     with srv.engine.connect() as conn:
-        row = conn.execute(select(people).where(people.c.team_id == team_id, people.c.id == person_id)).first()
+        row = conn.execute(select(people).where(people.c.team_id == team_id, people.c.id == person_id)).first() \
+            if person_id else None
     # Someone who may only see their own page can't learn whether another person exists.
     if not _lead(granted) and (row is None or row.user_id is None or row.user_id != granted.user_id):
         raise ApiError(403, "Not allowed.")
     if row is None or row.kind != "human":
         raise ApiError(404, "No such person.")
-    return _read(srv, team_id, "person", (chosen, person_id), lambda conn: metrics.person_view(
-        conn, team_id, srv.now(), chosen, person_id))
+    return _read(srv, team_id, "person", (chosen, row.id), lambda conn: metrics.person_view(
+        conn, team_id, srv.now(), chosen, row.id))
+
+
+@router.get(BASE + "/people/by-login/{login}")
+def get_person_by_login(login: str, request: Request, days: str = Query("30", max_length=3),
+                        granted: Granted = Depends(require("viewer", by_team()))) -> dict[str, Any]:
+    srv, chosen = server(request), _days(days)
+    if len(login) > LOGIN_MAX:
+        raise ApiError(404, "No such person.")
+    with srv.engine.connect() as conn:
+        person_id = metrics.person_by_login(conn, granted.target.team_id, login)
+    return _person_page(srv, granted, person_id, chosen)
+
+
+@router.get(BASE + "/people/{person_id}")
+def get_person(person_id: str, request: Request, days: str = Query("30", max_length=3),
+               granted: Granted = Depends(require("viewer", by_team()))) -> dict[str, Any]:
+    return _person_page(server(request), granted, person_id, _days(days))
 
 
 @router.get(f"{BASE}/findings")
@@ -221,18 +239,74 @@ def get_fixes(status: str | None = Query(None, max_length=16),
     return metrics.fixes_view()
 
 
-@router.get(BASE + "/prs/{pr_id}")
-def get_pr(pr_id: str, request: Request, granted: Granted = Depends(require("viewer", by_team()))) -> dict[str, Any]:
+@router.get(f"{BASE}/findings/specialists/{{specialist}}")
+def get_specialist(specialist: str, request: Request, days: str = Query("30", max_length=3),
+                   granted: Granted = Depends(require("viewer", by_team()))) -> dict[str, Any]:
+    if len(specialist) > NAME_MAX:
+        raise ApiError(400, "No such specialist.")
+    srv, team_id, chosen, lead = server(request), granted.target.team_id, _days(days), _lead(granted)
+    return _read(srv, team_id, "specialist", (chosen, specialist, lead), lambda conn: metrics.specialist_view(
+        conn, team_id, srv.now(), chosen, specialist, with_people=lead))
+
+
+@router.get(BASE + "/repos/{repo_id}/files")
+def get_file(repo_id: str, request: Request, path: str = Query(..., min_length=1, max_length=PATH_MAX),
+             days: str = Query("30", max_length=3),
+             granted: Granted = Depends(require("viewer", by_team()))) -> dict[str, Any]:
+    srv, team_id, chosen, lead = server(request), granted.target.team_id, _days(days), _lead(granted)
+    with srv.engine.connect() as conn:
+        _repo(conn, team_id, repo_id, 404)
+    return _read(srv, team_id, "file", (chosen, repo_id, path, lead), lambda conn: metrics.file_view(
+        conn, team_id, srv.now(), chosen, repo_id, path, with_people=lead))
+
+
+@router.get(f"{BASE}/prs")
+def get_prs(request: Request, days: str = Query("30", max_length=3), repo: str | None = Query(None, max_length=36),
+            stage: str | None = Query(None, max_length=32), push_class: str | None = Query(None, max_length=32),
+            category: str | None = Query(None, max_length=64), person: str | None = Query(None, max_length=36),
+            granted: Granted = Depends(require("viewer", by_team()))) -> dict[str, Any]:
+    if stage and stage not in metrics.STAGES:
+        raise ApiError(400, f"stage must be one of {', '.join(metrics.STAGES)}.")
+    if category and category not in taxonomy.CATEGORIES:
+        raise ApiError(400, "No such category.")
+    if person and not _lead(granted):
+        raise ApiError(403, "Not allowed.")
+    srv, team_id, chosen, lead = server(request), granted.target.team_id, _days(days), _lead(granted)
+    with srv.engine.connect() as conn:
+        repo_id, person_id = _repo(conn, team_id, repo), _person(conn, team_id, person)
+    params = (chosen, repo_id, stage or None, push_class or None, category or None, person_id, lead)
+    return _read(srv, team_id, "prs", params, lambda conn: metrics.pr_list(
+        conn, team_id, srv.now(), chosen, repo_id=repo_id, stage=stage or None, push_class=push_class or None,
+        category=category or None, person_id=person_id, with_people=lead))
+
+
+@router.get(BASE + "/repos/{repo_id}/prs/{number}")
+def get_pr_by_number(repo_id: str, number: int, request: Request,
+                     granted: Granted = Depends(require("viewer", by_team()))) -> dict[str, Any]:
     srv, team_id = server(request), granted.target.team_id
+    with srv.engine.connect() as conn:
+        _repo(conn, team_id, repo_id, 404)
+        pr_id = metrics.pr_id_by_number(conn, team_id, repo_id, number)
+    if pr_id is None:
+        raise ApiError(404, "No such pull request.")
+    return _pr_page(srv, team_id, pr_id)
+
+
+def _pr_page(srv: Server, team_id: str, pr_id: str) -> dict[str, Any]:
     found = _read(srv, team_id, "pr", (pr_id,), lambda conn: metrics.pr_detail(conn, team_id, pr_id, srv.now()))
     if found is None:
         raise ApiError(404, "No such pull request.")
     return found
 
 
+@router.get(BASE + "/prs/{pr_id}")
+def get_pr(pr_id: str, request: Request, granted: Granted = Depends(require("viewer", by_team()))) -> dict[str, Any]:
+    return _pr_page(server(request), granted.target.team_id, pr_id)
+
+
 @router.post(BASE + "/people/{person_id}/merge")
 def merge_person(person_id: str, request: Request, payload: dict[str, Any] = Body(...),
-                 granted: Granted = Depends(require(LEAD, by_team()))) -> dict[str, Any]:
+                 granted: Granted = Depends(require(LEAD, by_team(), step_up=True))) -> dict[str, Any]:
     srv = server(request)
     with _refusals(), srv.engine.begin() as conn:
         kept = people_admin.merge(conn, granted.target.team_id, person_id, payload.get("into"),

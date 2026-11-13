@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from sqlalchemy import Connection, String, and_, case, cast, func, or_, select, union
 
@@ -35,12 +35,14 @@ from armature.server.db.schema import (
     metadata,
     people,
     person_identities,
+    projects,
     runs,
     tool_calls,
 )
 from armature.server.insights import candidates as matcher
 from armature.server.insights import taxonomy
 from armature.server.insights.attribution import ARMATURE
+from armature.server.insights.labeling import COMMENT_VERSION
 
 DAYS = (7, 30, 90)
 TRAILING = timedelta(days=7)
@@ -151,8 +153,19 @@ def web_base(api_base: Any) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
+def _segments(value: str) -> str:
+    """Each segment percent-encoded as encodeURIComponent would, keeping the slashes. Empty, ".", and ".."
+    segments are dropped, because a browser resolves even an encoded ".." and would leave the repository."""
+    kept = (part for part in value.split("/") if part and unquote(part) not in (".", ".."))
+    return "/".join(quote(part, safe="!~*'()") for part in kept)
+
+
+def blob_url(base: str, full_name: str, ref: str | None, path: str) -> str:
+    return f"{base}/{_segments(full_name)}/blob/{_segments(ref or '') or 'HEAD'}/{_segments(path)}"
+
+
 def line_url(base: str, full_name: str, head: str | None, path: str, line: int | None) -> str:
-    return f"{base}/{full_name}/blob/{head or 'HEAD'}/{path}" + (f"#L{line}" if line else "")
+    return blob_url(base, full_name, head, path) + (f"#L{line}" if line else "")
 
 
 def _overlap(a: datetime, b: datetime, w: Window) -> float:
@@ -177,10 +190,10 @@ class PR:
     heads: set[str] = field(default_factory=set)
     approval: datetime | None = None
     intervals: list[tuple[datetime, datetime]] = field(default_factory=list)
+    id: str = ""
 
-    @property
-    def id(self) -> str:
-        return self.row.id
+    def __post_init__(self) -> None:
+        self.id = self.row.id
 
     @property
     def target(self) -> str:
@@ -248,6 +261,16 @@ def run_targets(conn: Connection, team_id: str, run_ids: Any) -> dict[str, str]:
     return targets
 
 
+def newest_logins(conn: Connection, team_id: str) -> dict[str, str]:
+    """Each person's GitHub login now: the github_login identity seen most recently."""
+    found: dict[str, str] = {}
+    for row in conn.execute(select(person_identities.c.person_id, person_identities.c.value).where(
+            person_identities.c.team_id == team_id, person_identities.c.kind == "github_login")
+            .order_by(person_identities.c.last_seen, person_identities.c.id)):
+        found[row.person_id] = row.value
+    return found
+
+
 def file_table() -> Any:
     """Phase 2b's per-pull-request file list, when this build has one."""
     return metadata.tables.get("gh_pr_files")
@@ -285,6 +308,7 @@ class Team:
         self.web = _web_bases(conn, team_id, self.repos)
         self.repo_by_name = {r.full_name.lower(): r.id for r in self.repos.values()}
         self.people = {p.id: p for p in conn.execute(select(people).where(people.c.team_id == team_id))}
+        self.logins = newest_logins(conn, team_id)
         self.armature = conn.execute(select(person_identities.c.person_id).where(
             person_identities.c.team_id == team_id, person_identities.c.kind == ARMATURE,
             person_identities.c.value == ARMATURE)).scalar()
@@ -378,7 +402,7 @@ class Team:
         self.comment_labels = {r.subject_id: r.label for r in conn.execute(
             select(labels.c.subject_id, labels.c.label).where(
                 labels.c.team_id == self.team_id, labels.c.subject_kind == COMMENT_KIND,
-                labels.c.subject_id.in_(comment_ids)))}
+                labels.c.taxonomy_version == COMMENT_VERSION, labels.c.subject_id.in_(comment_ids)))}
 
     def _files(self, conn: Connection) -> None:
         table = file_table()
@@ -488,12 +512,35 @@ class Team:
         self.comments_by: dict[str, list[tuple[PR, Any]]] = defaultdict(list)
         roots = []
         for pr in prs:
+            # Armature posts through a person's own gh CLI login, so its review's comments are never theirs.
+            armatures = {r.gh_review_id for r in pr.reviews if r.actor_source == ARMATURE}
             for c in pr.comments:
+                if c.gh_review_id is not None and c.gh_review_id in armatures:
+                    continue
                 self.comments_by[c.author_person_id].append((pr, c))
                 if (c.path and c.in_reply_to is None and c.author_gh_id != pr.row.author_gh_id
                         and self.human(c.author_person_id, c.author_login)):
                     roots.append((pr, c))
         self.root_comments = _Timeline(roots, lambda pair: pair[1].created_at_gh)
+        self.merged_by = {person: _Timeline(mine, lambda pr: pr.row.merged_at_gh)
+                          for person, mine in self.by_author.items()}
+        # Each person's reviews and comments on others' pull requests, and their first review of each one.
+        self.reviewed_by: dict[str, _Timeline] = {}
+        self.firsts_by: dict[str, _Timeline] = {}
+        for person, pairs in self.reviews_by.items():
+            theirs = [(pr, r) for pr, r in pairs if pr.row.author_person_id != person]
+            self.reviewed_by[person] = _Timeline(theirs, lambda pair: pair[1].submitted_at)
+            first: dict[str, tuple[PR, datetime]] = {}
+            for pr, r in theirs:
+                first.setdefault(pr.id, (pr, r.submitted_at))
+            self.firsts_by[person] = _Timeline(first.values(), lambda pair: pair[1])
+        self.wrote_by: dict[str, _Timeline] = {}
+        self.wrote_on: dict[tuple[str, str], list[Any]] = defaultdict(list)
+        for person, pairs in self.comments_by.items():
+            theirs = [(pr, c) for pr, c in pairs if pr.row.author_person_id != person]
+            self.wrote_by[person] = _Timeline(theirs, lambda pair: pair[1].created_at_gh)
+            for pr, c in theirs:
+                self.wrote_on[(person, pr.id)].append(c)
         self._flags = _Timeline(self.candidates, lambda c: c.row.created_at)
 
     def merged(self, w: Window, repo_id: str | None = None) -> list[PR]:
@@ -518,7 +565,8 @@ class Team:
     def pr_brief(self, pr: PR) -> dict[str, Any]:
         return {"id": pr.id, "repo_id": pr.repo.id, "repo": pr.repo.full_name, "number": pr.row.number,
                 "title": pr.row.title, "author_id": pr.row.author_person_id,
-                "author": self.name(pr.row.author_person_id) or pr.row.author_login, "state": pr.row.state,
+                "author": self.name(pr.row.author_person_id) or pr.row.author_login,
+                "author_login": self.logins.get(pr.row.author_person_id), "state": pr.row.state,
                 "url": pr.url()}
 
 
@@ -700,26 +748,20 @@ def _review_hours(comments: list[Any], pr: PR, review: Any) -> float:
 def person_measures(team: Team, w: Window, person_id: str, hot: set[tuple[str, str]]) -> dict[str, Any]:
     """The four areas for one person, read from their own rows. Substantive comments stay None until comments are
     labeled."""
-    shipped = [pr for pr in team.by_author.get(person_id, ()) if pr.row.merged_at_gh in w]
+    nothing = _Timeline((), lambda _: None)
+    shipped = team.merged_by.get(person_id, nothing).within(w)
     by_type = Counter(pr.change_type or "unclassified" for pr in shipped)
     sizes = [size_of(pr.row.additions, pr.row.deletions) for pr in shipped]
     rounds = sum(pr.rounds for pr in shipped)
     kept = sum(c.status == "kept" for pr in shipped for c in pr.candidates)
     traced = sum(_traced(team, link, w) for pr_id in team.own.get(person_id, ())
                  for link in team.links_to.get(pr_id, ()))
-    theirs = [(pr, r) for pr, r in team.reviews_by.get(person_id, ()) if pr.row.author_person_id != person_id]
-    given = [(pr, r) for pr, r in theirs if r.submitted_at in w]
+    given = team.reviewed_by.get(person_id, nothing).within(w)
     reviewed = {pr.id: pr for pr, _ in given}
     # Their earliest review of each pull request, counted only in the window it falls in. Request times aren't
     # stored, so it runs from the pull request's creation.
-    first: dict[str, tuple[PR, datetime]] = {}
-    for pr, r in theirs:
-        first.setdefault(pr.id, (pr, r.submitted_at))
-    written = [(pr, c) for pr, c in team.comments_by.get(person_id, ()) if pr.row.author_person_id != person_id]
-    mine: dict[str, list[Any]] = defaultdict(list)
-    for pr, c in written:
-        mine[pr.id].append(c)
-    recent = [c for _, c in written if c.created_at_gh in w]
+    firsts = team.firsts_by.get(person_id, nothing).within(w)
+    recent = [c for _, c in team.wrote_by.get(person_id, nothing).within(w)]
     # A count is final only once every comment in it is labeled.
     substantive = sum(team.comment_labels[c.id] == SUBSTANTIVE for c in recent) \
         if all(c.id in team.comment_labels for c in recent) else None
@@ -729,10 +771,10 @@ def person_measures(team: Team, w: Window, person_id: str, hot: set[tuple[str, s
         "quality": {"rounds_per_pr": _r(rounds / len(shipped)) if shipped else None,
                     "kept_per_round": _r(kept / rounds) if rounds else None, "bugs_traced": traced},
         "review": {"reviews_given": len(given), "lines_reviewed": sum(pr.lines or 0 for pr in reviewed.values()),
-                   "first_review_hours": _r(_median(_hours(at - pr.row.created_at_gh)
-                                                    for pr, at in first.values() if at in w)),
+                   "first_review_hours": _r(_median(_hours(at - pr.row.created_at_gh) for pr, at in firsts)),
                    "substantive_comments": substantive,
-                   "review_hours": _r(sum(_review_hours(mine.get(pr.id, ()), pr, r) for pr, r in given))},
+                   "review_hours": _r(sum(_review_hours(team.wrote_on.get((person_id, pr.id), ()), pr, r)
+                                          for pr, r in given))},
         "unblocking": {"hotspot_prs": sum(any((pr.repo.id, path) in hot for path in pr.paths()) for pr in shipped),
                        "platform_prs": sum(pr.change_type == PLATFORM for pr in shipped)},
     }
@@ -768,7 +810,7 @@ def people_rows(team: Team, w: Window, spots: list[dict[str, Any]] | None = None
     hot = _hot(spots if spots is not None else hotspots(team, w))
     rows = []
     for person_id in sorted(_active(team, w), key=lambda p: (team.people[p].display_name.lower(), p)):
-        rows.append({"id": person_id, "name": team.people[person_id].display_name,
+        rows.append({"id": person_id, "name": team.people[person_id].display_name, "login": team.logins.get(person_id),
                      "repo": _main_repo(team, person_id), **person_measures(team, w, person_id, hot)})
     return rows, _team_median(rows), hot
 
@@ -847,8 +889,16 @@ def findings_view(team: Team, w: Window, *, repo_id: str | None = None, category
                             "dropped_then_bug": len({c.row.id for c, _ in bugs})})
     specialists.sort(key=lambda s: (-s["dropped_then_bug"], -s["raised"], s["specialist"]))
     became.sort(key=lambda pair: pair[0].row.created_at, reverse=True)
+    per_repo: dict[str, Counter] = defaultdict(Counter)
+    for c in _filtered(team, w, repo_id, None, person_id):
+        if c.repo_id and c.label:
+            per_repo[c.repo_id][c.label] += 1
     return {
         "categories": [{"category": k, "count": now[k], "previous": before.get(k, 0)} for k in top],
+        "top_by_repo": [{"repo_id": r, "repo": team.repos[r].full_name,
+                         "category": min(counts, key=lambda k: (-counts[k], k)),
+                         "count": max(counts.values())}
+                        for r, counts in sorted(per_repo.items(), key=lambda kv: team.repos[kv[0]].full_name)],
         "unlabeled": sum(1 for c in chosen if c.label is None),
         "weekly": weekly,
         "specialists": specialists,
@@ -918,7 +968,7 @@ def fixes_view() -> dict[str, Any]:
 
 
 def _anonymous(brief: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in brief.items() if k not in ("author", "author_id")}
+    return {k: v for k, v in brief.items() if k not in ("author", "author_id", "author_login")}
 
 
 def attention(team: Team, w: Window, spots: list[dict[str, Any]] | None = None, *,
@@ -975,6 +1025,7 @@ def attention(team: Team, w: Window, spots: list[dict[str, Any]] | None = None, 
 
     if with_people:
         items += [{"kind": "waiting_on_review", "person_id": person_id, "person": team.name(person_id),
+                   "login": team.logins.get(person_id),
                    "prs": [waited(pr) for pr in prs]} for person_id, prs in stuck]
     elif stuck:
         every_pr = sorted((pr for _, prs in stuck for pr in prs), key=lambda pr: pr.row.created_at_gh)
@@ -1012,7 +1063,7 @@ def repos_list(conn: Connection, team_id: str) -> list[dict[str, Any]]:
 
 def repo_row(row: Any) -> dict[str, Any]:
     return {"id": row.id, "full_name": row.full_name, "name": row.full_name.rpartition("/")[2],
-            "enabled": row.enabled, "project_id": row.project_id}
+            "enabled": row.enabled, "project_id": row.project_id, "tracked_at": _iso(row.created_at)}
 
 
 def overview(conn: Connection, team_id: str, now: datetime, days: int, repo_id: str | None, *,
@@ -1030,7 +1081,8 @@ def overview(conn: Connection, team_id: str, now: datetime, days: int, repo_id: 
     }
     if with_people:
         rows, _, _ = people_rows(team, w, spots)
-        out["people"] = [{"id": r["id"], "name": r["name"], "repo": r["repo"], "merged": r["shipping"]["merged"],
+        out["people"] = [{"id": r["id"], "name": r["name"], "login": r["login"], "repo": r["repo"],
+                          "merged": r["shipping"]["merged"],
                           "rounds": r["quality"]["rounds_per_pr"], "reviews": r["review"]["reviews_given"],
                           "first_review_hours": r["review"]["first_review_hours"]} for r in rows]
     return out
@@ -1060,7 +1112,7 @@ def people_view(conn: Connection, team_id: str, now: datetime, days: int, repo_i
     previous, _, _ = people_rows(team, w.previous())
     before = {r["id"]: r[view] for r in previous}
     return {"scope": scope(w, days, repo_id), "view": view,
-            "rows": [{"id": r["id"], "name": r["name"], "repo": r["repo"], "measures": r[view],
+            "rows": [{"id": r["id"], "name": r["name"], "login": r["login"], "repo": r["repo"], "measures": r[view],
                       "previous": before.get(r["id"])} for r in rows],
             "team_median": median[view], "armature_reviews": armature_reviews(team, w)}
 
@@ -1101,7 +1153,8 @@ def person_view(conn: Connection, team_id: str, now: datetime, days: int, person
                       key=lambda pr: pr.row.created_at_gh)
     return {
         "scope": scope(w, days, None),
-        "person": {"id": person.id, "name": person.display_name, "repo": measures["repo"],
+        "person": {"id": person.id, "name": person.display_name, "login": team.logins.get(person.id),
+                   "repo": measures["repo"],
                    "repos": sorted({pr.repo.full_name for pr in team.by_author.get(person_id, ())})},
         **{area: measures[area] for area in VIEWS},
         "previous": {area: previous[area] for area in VIEWS},
@@ -1161,13 +1214,15 @@ def pr_detail(conn: Connection, team_id: str, pr_id: str, now: datetime) -> dict
         entry = round_for(r.head_sha if r.head_sha in pr.heads else None)
         entry["at"] = entry["at"] or _iso(r.submitted_at)
         entry["reviews"].append({"reviewer": team.name(r.reviewer_person_id) or r.reviewer_login,
+                                 "reviewer_login": team.logins.get(r.reviewer_person_id),
                                  "reviewer_id": r.reviewer_person_id, "state": r.state, "at": _iso(r.submitted_at),
                                  "url": r.url, "armature": r.actor_source == ARMATURE})
     for head in sorted(pr.posted_heads - {r.head_sha for r in pr.reviews}):
         round_for(head)
     for c in sorted(pr.comments, key=lambda c: c.created_at_gh):
         round_for(c.head_sha if c.head_sha in by_head else None)["comments"].append(
-            {"author": team.name(c.author_person_id) or c.author_login, "path": c.path, "line": c.line,
+            {"author": team.name(c.author_person_id) or c.author_login,
+             "author_login": team.logins.get(c.author_person_id), "path": c.path, "line": c.line,
              "at": _iso(c.created_at_gh), "url": c.url,
              "line_url": line_url(pr.web, name, c.head_sha, c.path, c.line) if c.path else None})
     for c in sorted(pr.candidates, key=lambda c: (c.row.created_at, c.row.specialist, c.row.ordinal)):
@@ -1199,3 +1254,122 @@ def pr_detail(conn: Connection, team_id: str, pr_id: str, now: datetime) -> dict
                   "commit": pr.row.merge_commit_sha} if pr.row.merged_at_gh else None,
         "links": links,
     }
+
+
+# Drill-down
+
+
+STAGES = {"waiting_first_review": "waiting_first_review", "in_review": "in_review",
+          "blocked": "blocked_by_conflicts", "waiting_on_ci": "waiting_on_ci",
+          "approved_to_merged": "approved_to_merged"}
+UNCLASSIFIED = "unclassified"
+PR_LIST_MAX = 100
+RECENT_PRS = 20
+DROPPED_SHOWN = 20
+FOR_FILE = frozenset({"reviews", "comments", "samples", "candidates", "files"})
+
+
+def pr_id_by_number(conn: Connection, team_id: str, repo_id: str, number: int) -> str | None:
+    return conn.execute(select(gh_pull_requests.c.id).where(
+        gh_pull_requests.c.team_id == team_id, gh_pull_requests.c.repo_row_id == repo_id,
+        gh_pull_requests.c.number == number)).scalar()
+
+
+def person_by_login(conn: Connection, team_id: str, login: str) -> str | None:
+    """The person a GitHub login names now: the identity seen most recently, since logins move between people."""
+    return conn.execute(select(person_identities.c.person_id).where(
+        person_identities.c.team_id == team_id, person_identities.c.kind == "github_login",
+        person_identities.c.value == login.lower())
+        .order_by(person_identities.c.last_seen.desc(), person_identities.c.id).limit(1)).scalar()
+
+
+def _branch(conn: Connection, team: Team, repo: Any) -> str | None:
+    """The repo's default branch: its project's, else the base of its newest pull request."""
+    if repo.project_id:
+        found = conn.execute(select(projects.c.default_branch).where(projects.c.id == repo.project_id)).scalar()
+        if found:
+            return found
+    newest = max((pr for pr in team.prs.values() if pr.repo.id == repo.id and pr.row.base_ref),
+                 key=lambda pr: pr.row.created_at_gh, default=None)
+    return newest.row.base_ref if newest else None
+
+
+def file_view(conn: Connection, team_id: str, now: datetime, days: int, repo_id: str, path: str,
+              *, with_people: bool) -> dict[str, Any]:
+    """One file of a repo: its link on GitHub, its flags and conflict hours each week for 12 weeks, and the pull
+    requests that touched it most recently."""
+    w = window(now, days)
+    team = Team(conn, team_id, _since(w, timedelta(weeks=WEEKS)), now, repo_id=repo_id, children=FOR_FILE)
+    repo = team.repos[repo_id]
+    touched = [pr for pr in team.prs.values() if path in pr.paths()]
+    ends = [now - timedelta(weeks=WEEKS - 1 - i) for i in range(WEEKS)]
+
+    def flags(span: Window) -> int:
+        return (sum(1 for c in team.flags(span) if c.repo_id == repo_id and c.row.path == path)
+                + sum(1 for pr, c in team.root_comments.within(span) if pr.repo.id == repo_id and c.path == path))
+
+    def conflicts(span: Window) -> float:
+        return sum(pr.conflict_hours(span) for pr in team.conflicted if pr.files and path in pr.files)
+
+    weeks = [Window(end - timedelta(weeks=1), end) for end in ends]
+    brief = team.pr_brief if with_people else (lambda pr: _anonymous(team.pr_brief(pr)))
+    recent = sorted(touched, key=lambda pr: pr.row.merged_at_gh or pr.row.created_at_gh, reverse=True)
+    return {"scope": scope(w, days, repo_id), "repo": repo_row(repo), "path": path,
+            "url": blob_url(team.web[repo_id], repo.full_name, _branch(conn, team, repo), path),
+            "findings": {"value": flags(w), "previous": flags(w.previous())},
+            "conflict_hours": {"value": _r(conflicts(w)), "previous": _r(conflicts(w.previous()))},
+            "churn": {"value": sum(1 for pr in team.merged(w, repo_id) if path in pr.paths()),
+                      "previous": sum(1 for pr in team.merged(w.previous(), repo_id) if path in pr.paths())},
+            "weekly": {"weeks": [_iso(end) for end in ends], "findings": [flags(span) for span in weeks],
+                       "conflict_hours": [_r(conflicts(span)) for span in weeks]},
+            "prs": [{**brief(pr), "merged_at": _iso(pr.row.merged_at_gh), "created_at": _iso(pr.row.created_at_gh)}
+                    for pr in recent[:RECENT_PRS]]}
+
+
+def pr_list(conn: Connection, team_id: str, now: datetime, days: int, *, repo_id: str | None, stage: str | None,
+            push_class: str | None, category: str | None, person_id: str | None,
+            with_people: bool) -> dict[str, Any]:
+    """Pull requests for a drill-down. With a stage, the PRs merged in the window, longest in that stage first.
+    Without one, those merged or opened in the window, newest first. Every filter given narrows the list."""
+    w = window(now, days)
+    team = Team(conn, team_id, _since(w), now, repo_id=repo_id, children=FOR_REPO)
+    if stage is not None:
+        chosen = team.merged(w, repo_id)
+    else:
+        chosen = list({pr.id: pr for pr in (*team.merged(w, repo_id), *team.opened(w, repo_id))}.values())
+    if push_class is not None:
+        wanted = None if push_class == UNCLASSIFIED else push_class
+        chosen = [pr for pr in chosen if any(p.push_class == wanted and p.pushed_at in w for p in pr.pushes)]
+    if category is not None:
+        chosen = [pr for pr in chosen if any(c.label == category for c in pr.candidates)]
+    if person_id is not None:
+        chosen = [pr for pr in chosen if pr.row.author_person_id == person_id]
+    brief = team.pr_brief if with_people else (lambda pr: _anonymous(team.pr_brief(pr)))
+    rows = []
+    for pr in chosen:
+        hours = pr_stages(pr)[STAGES[stage]] if stage is not None else None
+        rows.append({**brief(pr), "stage_hours": hours, "rounds": pr.rounds,
+                     "merged_at": _iso(pr.row.merged_at_gh), "created_at": _iso(pr.row.created_at_gh),
+                     "_at": pr.row.merged_at_gh or pr.row.created_at_gh})
+    if stage is not None:
+        rows.sort(key=lambda r: (-(r["stage_hours"] or 0), r["repo"], r["number"]))
+    else:
+        rows.sort(key=lambda r: (r["_at"], r["repo"], r["number"]), reverse=True)
+    for row in rows:
+        del row["_at"]
+    return {"scope": scope(w, days, repo_id), "stage": stage, "push_class": push_class, "category": category,
+            "person_id": person_id, "total": len(rows), "prs": rows[:PR_LIST_MAX]}
+
+
+def specialist_view(conn: Connection, team_id: str, now: datetime, days: int, specialist: str,
+                    *, with_people: bool) -> dict[str, Any]:
+    """A specialist's most recent dropped flags in the window, newest first."""
+    w = window(now, days)
+    team = Team(conn, team_id, w.start, now, children=FOR_FINDINGS)
+    brief = team.pr_brief if with_people else (lambda pr: _anonymous(team.pr_brief(pr)))
+    raised = [c for c in team.flags(w) if c.row.specialist == specialist]
+    dropped = sorted((c for c in raised if c.status == "dropped"),
+                     key=lambda c: (c.row.created_at, c.row.id), reverse=True)
+    return {"scope": scope(w, days, None), "specialist": specialist, "raised": len(raised),
+            "dropped": len(dropped),
+            "flags": [{**_flag(c), "pr": brief(c.pr) if c.pr else None} for c in dropped[:DROPPED_SHOWN]]}
