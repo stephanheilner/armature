@@ -82,6 +82,10 @@ KIND = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 EID = re.compile(r"^([A-Za-z0-9_-]{1,64}):(\d{1,18})$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 MAX_RAISED_BY = 20
+MAX_ATTEMPTS = 16
+MAX_MODELS = 16
+MODEL_USAGE_FIELDS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
+                      "cost_usd")
 RUNNER_KEY = re.compile(r"\bark_[\w-]{40,}")
 # Tool grants and vendor token shapes, should a step ever print one.
 TOKEN_SHAPES = re.compile(r"\b(?:atg_[\w.-]{20,}|gh[opsur]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|xox[abeoprs]-[\w-]{10,}"
@@ -361,6 +365,49 @@ def finding_row(project_id: str | None, step_id: str | None, now: datetime, payl
             "title": _text(payload.get("title"), 2000), "body": body, "step_id": step_id, "created_at": now,
             "raised_by": raised_by or None, "decision": decision, "reason": _text(payload.get("reason"), 2000),
             "fix_sha": fix_sha if isinstance(fix_sha, str) and SHA.fullmatch(fix_sha) else None}
+
+
+def _nul_free(value: Any, limit: int) -> str | None:
+    """Text for an llm_calls column, without the NUL characters Postgres rejects."""
+    return _text(value.replace("\x00", ""), limit) if isinstance(value, str) else None
+
+
+def _attempt(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    return {"tier": _nul_free(value.get("tier"), 64), "model": _nul_free(value.get("model"), 191),
+            "input_tokens": int(_number(value.get("input_tokens"))),
+            "output_tokens": int(_number(value.get("output_tokens"))),
+            "cost_usd": _number(value.get("cost_usd")), "outcome": _nul_free(value.get("outcome"), 32)}
+
+
+def _model_usage(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    found = {}
+    for model, usage in list(value.items())[:MAX_MODELS]:
+        name = _nul_free(model, 191)
+        if name and isinstance(usage, dict):
+            found[name] = {k: _number(v) if k == "cost_usd" else int(_number(v)) for k, v in usage.items()
+                           if k in MODEL_USAGE_FIELDS}
+    return found or None
+
+
+def llm_call_row(team_id: str, seq: int, key: str | None, now: datetime, payload: dict[str, Any], cost: float,
+                 tokens_in: int, tokens_out: int) -> dict[str, Any]:
+    """The llm_calls row a ``cost`` event makes: what model, tier, and effort actually produced the step's output."""
+    attempts = payload.get("attempts")
+    attempts = [a for a in map(_attempt, attempts[:MAX_ATTEMPTS]) if a] if isinstance(attempts, list) else []
+    index = _index(payload.get("escalation_index"))
+    return {"team_id": team_id, "seq": seq, "step_key": _nul_free(key, 191),
+            "model_id": _nul_free(payload.get("model"), 191), "provider": _nul_free(payload.get("provider"), 64),
+            "alias": _nul_free(payload.get("alias"), 191), "tier": _nul_free(payload.get("tier"), 64),
+            "requested_effort": _nul_free(payload.get("requested_effort"), 16),
+            "reported_effort": _nul_free(payload.get("effort"), 16),
+            "escalation_index": index if index is not None and 0 <= index < MAX_ATTEMPTS else None,
+            "input_tokens": tokens_in, "output_tokens": tokens_out, "cost_usd": cost, "attempts": attempts or None,
+            "model_usage": _model_usage(payload.get("model_usage")), "cached": payload.get("cached") is True,
+            "created_at": now}
 
 
 def store_findings(engine: Engine, keyring: Keyring, run_id: str, step_id: str, payloads: list[dict[str, Any]],
@@ -714,8 +761,10 @@ class LiveHub:
             change.cost_usd += cost
             change.input_tokens += tokens_in
             change.output_tokens += tokens_out
-            if step_id is not None:
-                key = step_key(step_id, parent)
+            key = step_key(step_id, parent) if step_id is not None else None
+            change.llm_calls.append(llm_call_row(state.team_id, event["seq"], key, now, payload, cost, tokens_in,
+                                                 tokens_out))
+            if key is not None:
                 step = change.steps.setdefault(key, StepChange(step_id=step_id))
                 step.cost_usd += cost
                 step.input_tokens += tokens_in

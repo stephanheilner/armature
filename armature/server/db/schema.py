@@ -641,6 +641,32 @@ run_artifacts = Table(
     PrimaryKeyConstraint("run_id", "name"),
 )
 
+# What one cost event says actually ran. The unique key catches a batch the writer applies again after an ambiguous
+# commit. A client event resent after a server restart gets a new seq, so it isn't caught.
+llm_calls = Table(
+    "llm_calls", metadata,
+    _id(),
+    Column("team_id", String(36), ForeignKey("teams.id"), nullable=False),
+    Column("run_id", String(36), ForeignKey("runs.id"), nullable=False),
+    Column("seq", BigInteger, nullable=False),
+    Column("step_key", String(191)),
+    Column("model_id", String(191)),
+    Column("provider", String(64)),
+    Column("alias", String(191)),
+    Column("tier", String(64)),
+    Column("requested_effort", String(16)),
+    Column("reported_effort", String(16)),
+    Column("escalation_index", Integer),
+    Column("input_tokens", BigInteger),
+    Column("output_tokens", BigInteger),
+    Column("cost_usd", Numeric(14, 6)),
+    Column("attempts", JSON),
+    Column("model_usage", JSON),
+    Column("cached", Boolean, nullable=False, default=False, server_default=false()),
+    _ts("created_at"),
+    UniqueConstraint("run_id", "seq"),
+)
+
 runner_keys = Table(
     "runner_keys", metadata,
     _id(),

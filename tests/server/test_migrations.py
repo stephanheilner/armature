@@ -882,3 +882,26 @@ def test_0028_adds_runner_pauses_and_downgrade_drops_it(db_url):
         assert "pauses" not in {c["name"] for c in inspect(engine).get_columns("runners")}
     finally:
         engine.dispose()
+
+
+def test_0029_adds_llm_calls_and_downgrade_drops_it(db_url):
+    from alembic import command
+
+    from armature.server.db import alembic_config
+    migrate(db_url)
+    engine = make_engine(db_url)
+    try:
+        insp = inspect(engine)
+        assert "llm_calls" in insp.get_table_names()
+        assert {tuple(u["column_names"]) for u in insp.get_unique_constraints("llm_calls")} == {("run_id", "seq")}
+        columns = {c["name"]: c for c in insp.get_columns("llm_calls")}
+        assert not columns["team_id"]["nullable"] and not columns["cached"]["nullable"]
+        assert {"alias", "cached"} <= columns.keys()
+    finally:
+        engine.dispose()
+    command.downgrade(alembic_config(db_url), "0028")
+    engine = make_engine(db_url)
+    try:
+        assert "llm_calls" not in inspect(engine).get_table_names()
+    finally:
+        engine.dispose()

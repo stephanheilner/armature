@@ -97,8 +97,9 @@ class AgentError(RuntimeError):
     pass
 
 
-def model_env(alias: str, harness: Harness) -> tuple[str, dict[str, str]]:
-    """The model id and credential env for ``alias``: from the run's bundle on a server, else this host's env.
+def model_env(alias: str, harness: Harness) -> tuple[str, dict[str, str], str | None, str]:
+    """The model id, credential env, provider kind, and alias for ``alias``: from the run's bundle on a server, else
+    this host's env, which names no provider.
 
     A run from a server never falls back to a literal model id with whatever credentials its environment holds.
     """
@@ -108,8 +109,10 @@ def model_env(alias: str, harness: Harness) -> tuple[str, dict[str, str]]:
         found = json.loads(raw or "{}").get(alias)
         if not isinstance(found, dict):
             raise AgentError(f"model alias {alias} isn't configured for this project")
-        return str(found["model"]), {str(k): str(v) for k, v in (found.get("env") or {}).items()}
-    return alias, {name: os.environ[name] for name in harness.credentials if name in os.environ}
+        provider = found.get("provider")
+        return (str(found["model"]), {str(k): str(v) for k, v in (found.get("env") or {}).items()},
+                provider if isinstance(provider, str) else None, str(found.get("alias") or alias))
+    return alias, {name: os.environ[name] for name in harness.credentials if name in os.environ}, None, alias
 
 
 def repo_host(repo: Any) -> str:
@@ -651,6 +654,7 @@ class AgentNode:
         self.total_cost_usd = 0.0
         self.sessions = 0
         self.model = ""
+        self._cost_fields: dict[str, Any] = {}
         self.session_id: str | None = None
         self._base: str | None = None
         self._repo_skills: dict[str, dict[str, tuple[bytes, bool]]] = {}
@@ -684,7 +688,8 @@ class AgentNode:
         if self._user is not None:
             self._group = pwd.getpwnam(self._user).pw_gid
         harness = HARNESSES[agent.harness]
-        self.model, credentials = model_env(agent.model, harness)
+        self.model, credentials, provider, alias = model_env(agent.model, harness)
+        self._cost_fields = {"requested_effort": agent.effort, "provider": provider, "alias": alias}
         prompt = _render(agent.prompt, context)
         if not all(CONTEXT_FILE_NAME.fullmatch(name) for name in agent.context_files):
             raise AgentError("A context file name is not valid.")
@@ -859,7 +864,8 @@ class AgentNode:
 
     async def _session(self, harness: Harness, launch: Launch, env: dict[str, str], cwd: Path, prompt: str) -> str:
         self.sessions += 1
-        parser = ClaudeStreamParser(self._emitter, self._step_id, self._fields) if self._emitter else None
+        parser = ClaudeStreamParser(self._emitter, self._step_id, self._fields,
+                                    cost_fields=self._cost_fields) if self._emitter else None
         # Unnamed files, since Claude Code drops output still unwritten to a full pipe when it exits.
         out, err = tempfile.TemporaryFile(), tempfile.TemporaryFile()
         try:

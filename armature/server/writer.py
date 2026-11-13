@@ -26,6 +26,7 @@ from armature.server import runners, threads
 from armature.server.db import new_id
 from armature.server.db.schema import (
     findings,
+    llm_calls,
     run_artifacts,
     run_events,
     run_steps,
@@ -73,6 +74,7 @@ class RunChange:
     end: tuple[str, datetime, str | None] | None = None
     steps: dict[str, StepChange] = field(default_factory=dict)
     findings: list[dict[str, Any]] = field(default_factory=list)
+    llm_calls: list[dict[str, Any]] = field(default_factory=list)
     artifacts: dict[str, dict[str, Any]] = field(default_factory=dict)
     summary: dict[str, Any] | None = None
     location: dict[str, Any] | None = None
@@ -288,6 +290,7 @@ def _merge_run(into: RunChange, change: RunChange) -> None:
     for key, step in change.steps.items():
         merge_step(into.steps.setdefault(key, StepChange(step_id=step.step_id)), step)
     into.findings.extend(change.findings)
+    into.llm_calls.extend(change.llm_calls)
     into.artifacts.update(change.artifacts)
     if change.summary:
         into.summary = merge_summary(into.summary, change.summary)
@@ -366,6 +369,8 @@ def _apply_run(conn: Connection, run_id: str, change: RunChange) -> None:
         _upsert_step(conn, run_id, key, step)
     if change.findings:
         conn.execute(insert(findings), [{"id": new_id(), "run_id": run_id, **f} for f in change.findings])
+    if change.llm_calls:
+        _insert_llm_calls(conn, run_id, change.llm_calls)
     for name, artifact in change.artifacts.items():
         conn.execute(delete(run_artifacts).where(run_artifacts.c.run_id == run_id, run_artifacts.c.name == name))
         conn.execute(insert(run_artifacts).values(run_id=run_id, **artifact))
@@ -374,6 +379,17 @@ def _apply_run(conn: Connection, run_id: str, change: RunChange) -> None:
         # Imported here, since the broker imports ingest, which imports this module.
         from armature.server import broker
         broker.run_ended(run_id)
+
+
+def _insert_llm_calls(conn: Connection, run_id: str, calls: list[dict[str, Any]]) -> None:
+    # Skips seqs already stored, as when a batch is applied again after an ambiguous commit. Only this thread inserts.
+    new = {call["seq"]: call for call in calls}
+    stored = set(conn.execute(select(llm_calls.c.seq).where(llm_calls.c.run_id == run_id,
+                                                            llm_calls.c.seq.in_(list(new)))).scalars())
+    rows = [{"id": new_id(), "run_id": run_id, **call, "cost_usd": _money(call["cost_usd"])}
+            for seq, call in new.items() if seq not in stored]
+    if rows:
+        conn.execute(insert(llm_calls), rows)
 
 
 def server_outcome(conn: Connection, run_id: str, outcome: str) -> None:

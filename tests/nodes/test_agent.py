@@ -276,6 +276,23 @@ async def test_stream_becomes_events_tagged_with_role(stub, tmp_path):
     assert all(step == "review" and payload["role"] == "security" for _, step, payload in recorder.events)
 
 
+async def test_cost_event_carries_the_effort_the_step_requested(stub, tmp_path):
+    recorder = Recorder()
+    await AgentNode(stage(effort="xhigh"), root=tmp_path, emitter=recorder, step_id="review").execute({})
+    [cost] = [payload for kind, _, payload in recorder.events if kind == "cost"]
+    assert cost["requested_effort"] == "xhigh" and cost["model"] == "us.anthropic.claude-sonnet-5-5"
+    assert cost["alias"] == "sonnet" and "provider" not in cost
+
+
+async def test_cost_event_carries_the_bundles_provider_and_alias(stub, tmp_path, monkeypatch):
+    monkeypatch.setenv(MODELS_ENV, json.dumps({"sonnet": {"model": "claude-sonnet-5-5", "provider": "bedrock",
+                                                          "alias": "sonnet", "env": {}}}))
+    recorder = Recorder()
+    await AgentNode(stage(), root=tmp_path, emitter=recorder, step_id="review").execute({})
+    [cost] = [payload for kind, _, payload in recorder.events if kind == "cost"]
+    assert (cost["provider"], cost["alias"]) == ("bedrock", "sonnet") and "requested_effort" not in cost
+
+
 def git(*args, cwd):
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
                    env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",

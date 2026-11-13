@@ -23,15 +23,40 @@ def _text(value: Any) -> str:
     return text
 
 
+_MODEL_USAGE_FIELDS = {
+    "inputTokens": "input_tokens",
+    "outputTokens": "output_tokens",
+    "cacheReadInputTokens": "cache_read_input_tokens",
+    "cacheCreationInputTokens": "cache_creation_input_tokens",
+    "costUSD": "cost_usd",
+}
+
+
+def model_usage(value: Any) -> dict[str, dict[str, Any]] | None:
+    """The result's ``modelUsage``, per model, with only its token and cost counts."""
+    if not isinstance(value, dict):
+        return None
+    found = {}
+    for model, usage in value.items():
+        if isinstance(model, str) and isinstance(usage, dict):
+            found[model] = {name: usage[key] for key, name in _MODEL_USAGE_FIELDS.items()
+                            if isinstance(usage.get(key), int | float) and not isinstance(usage.get(key), bool)}
+    return found or None
+
+
 class ClaudeStreamParser:
-    def __init__(self, emitter: Emitter, step_id: str | None = None, fields: dict[str, Any] | None = None):
+    def __init__(self, emitter: Emitter, step_id: str | None = None, fields: dict[str, Any] | None = None,
+                 cost_fields: dict[str, Any] | None = None):
         self._emitter = emitter
         self._step_id = step_id
         self._fields = dict(fields or {})
+        # What the step asked for, such as its effort and provider, which only the cost event carries.
+        self._cost_fields = dict(cost_fields or {})
         self._tool_names: dict[str, str] = {}
         self._started = False
         self._ended = False
         self._model: str | None = None
+        self._effort: str | None = None
         self._session_id: str | None = None
 
     def feed(self, line: str) -> None:
@@ -65,8 +90,11 @@ class ClaudeStreamParser:
             return
         self._started = True
         self._model = message.get("model")
+        effort = message.get("effort")
+        self._effort = effort if isinstance(effort, str) else None
         self._session_id = message.get("session_id")
-        self._emit("session_start", model=self._model, session_id=self._session_id)
+        self._emit("session_start", model=self._model, session_id=self._session_id,
+                   **({"effort": self._effort} if self._effort else {}))
 
     def _on_assistant(self, message: dict[str, Any]) -> None:
         body = message.get("message") or {}
@@ -100,6 +128,8 @@ class ClaudeStreamParser:
 
     def _on_result(self, message: dict[str, Any]) -> None:
         usage = message.get("usage") or {}
+        attribution = {**self._cost_fields, "effort": self._effort,
+                       "model_usage": model_usage(message.get("modelUsage"))}
         self._emit(
             "cost",
             model=self._model,
@@ -109,6 +139,7 @@ class ClaudeStreamParser:
             cache_creation_input_tokens=usage.get("cache_creation_input_tokens", 0),
             cache_read_input_tokens=usage.get("cache_read_input_tokens", 0),
             session_id=message.get("session_id") or self._session_id,
+            **{key: value for key, value in attribution.items() if value is not None},
         )
         self._emit(
             "session_end",

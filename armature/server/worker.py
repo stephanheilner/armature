@@ -529,7 +529,8 @@ def agent_models(conn: Connection, keyring: Keyring, team_id: str, project_id: s
             raise JobError(f"The credential secret of the provider for {alias} is not set.")
         if not instance and defs.credential_team(row) is None and (row.config or {}).get("credential_secret"):
             raise JobError(f"The provider for {alias} uses a secret for all teams, and a team runner can't receive one.")
-        models[alias] = {"model": model, "env": _provider_env(row, defs.provider_credential(conn, keyring, row))}
+        models[alias] = {"model": model, "provider": row.kind, "alias": alias,
+                         "env": _provider_env(row, defs.provider_credential(conn, keyring, row))}
     return {MODELS_ENV: json.dumps(models)} if models else {}
 
 

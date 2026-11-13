@@ -4,6 +4,7 @@ import os
 import stat
 import threading
 import time
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import func, insert, select, update
@@ -15,6 +16,7 @@ from armature.server.db import new_id
 from armature.server.db.schema import (
     audit,
     findings,
+    llm_calls,
     memberships,
     projects,
     run_events,
@@ -24,6 +26,8 @@ from armature.server.db.schema import (
     teams,
     workflows,
 )
+from armature.server.ingest import llm_call_row
+from armature.server.writer import RunChange, _apply_run
 from tests.server.app_support import Clock, add_membership, add_user
 from tests.server.live_support import (
     SSE,
@@ -250,6 +254,77 @@ def test_ingest_writes_summary_on_run_end(live, world, keyring, clock):
     assert post(http, token, line("log", None, text="late")) == {"accepted": 0, "rejected": 1, "duplicates": 0}
     listed = viewer.get("/api/runs", params={"status": "failed"}).json()["runs"]
     assert listed[0]["id"] == run["run_id"] and listed[0]["workflow"] == "pr-review"
+
+
+def test_cost_events_record_what_ran_once_each_and_the_run_detail_shows_it(live, world, clock):
+    http = live.client()
+    run = register(http, world["key"])
+    attempts = [{"tier": "small", "model": "gpt-4o-mini", "input_tokens": 50, "output_tokens": 10, "cost_usd": 0.001,
+                 "outcome": "parse_error"},
+                {"tier": "large", "model": "anthropic/claude-opus-5-5", "input_tokens": 60, "output_tokens": 12,
+                 "cost_usd": 0.02, "outcome": "ok"}]
+    usage = {"claude-sonnet-5-5": {"input_tokens": 10, "output_tokens": 2, "cost_usd": 0.4, "junk": "x"}}
+    post(http, run["token"],
+         line("step_start", "judge"),
+         line("cost", "judge", model="anthropic/claude-opus-5-5", input_tokens=60, output_tokens=12, cost_usd=0.021,
+              tier="large", provider="anthropic", requested_effort="high", attempts=attempts, escalation_index=1,
+              cached=True),
+         line("step_start", "review"),
+         line("cost", "review", model="claude-sonnet-5-5", input_tokens=10, output_tokens=2, cost_usd=0.4,
+              effort="medium", requested_effort="high", provider="anthropic", alias="sonnet", model_usage=usage),
+         line("cost", "review", model="claude-opus-5-5", input_tokens=10, output_tokens=2, cost_usd=0.1,
+              effort="xhigh", requested_effort="max", provider="bedrock", alias="opus"),
+         line("step_start", "build"))
+    live.flush()
+    with live.engine.connect() as conn:
+        rows = conn.execute(select(llm_calls).where(llm_calls.c.run_id == run["run_id"])
+                            .order_by(llm_calls.c.seq)).all()
+    assert [(r.seq, r.step_key, r.team_id) for r in rows] == [
+        (2, "judge", world["team"]), (4, "review", world["team"]), (5, "review", world["team"])]
+    judge, review, _ = rows
+    assert (judge.model_id, judge.provider, judge.tier, judge.requested_effort, judge.reported_effort,
+            judge.escalation_index, judge.cached) == ("anthropic/claude-opus-5-5", "anthropic", "large", "high",
+                                                      None, 1, True)
+    assert float(judge.cost_usd) == pytest.approx(0.021) and judge.input_tokens == 60
+    assert [a["outcome"] for a in judge.attempts] == ["parse_error", "ok"]
+    assert (review.alias, review.requested_effort, review.reported_effort, review.cached) == (
+        "sonnet", "high", "medium", False)
+    assert review.model_usage == {"claude-sonnet-5-5": {"input_tokens": 10, "output_tokens": 2, "cost_usd": 0.4}}
+
+    replay = RunChange(llm_calls=[
+        llm_call_row(world["team"], seq, "judge", clock(), {"model": "other"}, 9.0, 1, 1) for seq in (2, 99)])
+    with live.engine.begin() as conn:
+        _apply_run(conn, run["run_id"], replay)
+    with live.engine.connect() as conn:
+        stored = {r.seq: r for r in conn.execute(select(llm_calls).where(llm_calls.c.run_id == run["run_id"]))}
+    assert sorted(stored) == [2, 4, 5, 99]
+    assert stored[2].model_id == "anthropic/claude-opus-5-5" and float(stored[2].cost_usd) == pytest.approx(0.021)
+    assert stored[99].model_id == "other"
+
+    steps = {s["step_id"]: s for s in live.client(world["users"]["viewer"])
+             .get(f"/api/runs/{run['run_id']}").json()["steps"]}
+    fields = ("model", "provider", "alias", "tier", "requested_effort", "reported_effort")
+    assert {k: steps["review"][k] for k in fields} == {
+        "model": "claude-opus-5-5", "provider": "bedrock", "alias": "opus", "tier": None, "requested_effort": "max",
+        "reported_effort": "xhigh"}
+    assert {k: steps["build"][k] for k in fields} == dict.fromkeys(fields)
+
+
+def test_llm_call_row_caps_hostile_payloads():
+    payload = {"model": "m\x00x", "provider": "\x00", "alias": "a\x00b", "tier": "t\x00",
+               "attempts": [{"tier": "small", "model": "x\x00y", "input_tokens": True, "output_tokens": 2 ** 40,
+                             "outcome": "ok"}] * 40,
+               "model_usage": {f"m{i}\x00": {"input_tokens": 1, "cost_usd": 0.1} for i in range(40)}}
+    now = datetime(2026, 11, 13, tzinfo=UTC)
+    row = llm_call_row("team", 1, "step\x00", now, {**payload, "escalation_index": True}, 0.0, 0, 0)
+    assert len(row["attempts"]) == 16 and len(row["model_usage"]) == 16
+    assert row["escalation_index"] is None
+    assert (row["model_id"], row["provider"], row["alias"], row["tier"], row["step_key"]) == (
+        "mx", None, "ab", "t", "step")
+    assert row["attempts"][0]["model"] == "xy" and row["attempts"][0]["input_tokens"] == 0
+    assert "m0" in row["model_usage"] and row["cached"] is False
+    assert llm_call_row("team", 1, None, now, {"escalation_index": 2 ** 40}, 0.0, 0, 0)["escalation_index"] is None
+    assert llm_call_row("team", 1, None, now, {"escalation_index": 2}, 0.0, 0, 0)["escalation_index"] == 2
 
 
 def test_token_is_bound_to_its_run(live, world):

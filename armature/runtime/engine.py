@@ -845,12 +845,19 @@ class Harness:
                         _escalation_count = result.pop("_escalation_count", 0)
                         _cost_usd = result.pop("_cost_usd", 0.0)
                         self._total_cost_usd += _cost_usd
-                        _model = _llm_node._resolve_model()
+                        _attribution = result.pop("_attribution", None) or {}
+                        _cached = result.pop("_cached", False)
+                        _model = _attribution.get("model") or _llm_node._resolve_model()
                         _input_tokens = result.pop("_input_tokens", 0)
                         _output_tokens = result.pop("_output_tokens", 0)
                         self._emit(
                             "cost", stage.id, model=_model, input_tokens=_input_tokens,
                             output_tokens=_output_tokens, cost_usd=_cost_usd,
+                            **({"tier": _attribution.get("tier"), "provider": _attribution.get("provider"),
+                                "requested_effort": _attribution.get("requested_effort"),
+                                "attempts": _attribution.get("attempts") or [],
+                                "escalation_index": _escalation_count} if _attribution else {}),
+                            **({"cached": True} if _cached else {}),
                         )
                         await self._record_trace(TraceRecord(
                             run_id=self._run_id,

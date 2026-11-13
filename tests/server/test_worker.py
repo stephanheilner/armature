@@ -478,7 +478,8 @@ def test_an_agent_job_bundles_its_skills_and_model_credential(sqlite_engine, key
     [call] = spawned
     env = call["env"]
     assert json.loads(env["ARMATURE_AGENT_MODELS"]) == {
-        "review": {"model": "claude-sonnet-5-5", "env": {"CLAUDE_CODE_OAUTH_TOKEN": "oauth-token"}}}
+        "review": {"model": "claude-sonnet-5-5", "provider": "claude-subscription", "alias": "review",
+                   "env": {"CLAUDE_CODE_OAUTH_TOKEN": "oauth-token"}}}
     skills_dir = tmp_path / "work" / job_id / "skills"
     assert env["ARMATURE_SKILLS_DIR"] == str(skills_dir)
     assert (skills_dir / "kotlin-review" / "SKILL.md").read_text() == "team skill"
@@ -607,7 +608,8 @@ def test_a_project_skill_and_model_alias_win(sqlite_engine, keyring, clock, worl
     _worker(sqlite_engine, keyring, clock, tmp_path).tick()
     env = spawned[0]["env"]
     assert json.loads(env["ARMATURE_AGENT_MODELS"]) == {
-        "review": {"model": "claude-opus-5-5", "env": {"ANTHROPIC_API_KEY": "project-key"}}}
+        "review": {"model": "claude-opus-5-5", "provider": "anthropic", "alias": "review",
+                   "env": {"ANTHROPIC_API_KEY": "project-key"}}}
     assert (tmp_path / "work" / job_id / "skills" / "kotlin-review" / "SKILL.md").read_text() == "project skill"
     assert env["ARMATURE_GIT_HOSTS"] == "git.project.test"
 

@@ -5,7 +5,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -115,6 +115,50 @@ async def test_failing_stage_emits_retry_step_failed_and_failed_run(reader, tmp_
     assert kinds[-2:] == ["step_failed", "run_end"]
     assert events[-1]["payload"]["status"] == "failed"
     assert events[-1]["payload"]["error"]
+
+
+def _response(content, cost):
+    response = MagicMock()
+    response.choices = [MagicMock()]
+    response.choices[0].message.content = content
+    response.choices[0].message.tool_calls = None
+    response.usage.prompt_tokens, response.usage.completion_tokens = 50, 10
+    response._hidden_params = {"response_cost": cost}
+    return response
+
+
+async def test_cost_event_names_the_model_that_produced_the_output_after_escalation(reader, tmp_path):
+    spec = HarnessSpec(
+        name="events-escalate",
+        stages=[Stage(id="judge", output_mode="guided_json",
+                      role=Role(name="Judge", type=RoleType.WORKER, description="decide", model_tier="small"))],
+        model_tiers=ModelTiers(small=ModelTierConfig(provider="openai", model="gpt-4o-mini"),
+                               large=ModelTierConfig(provider="anthropic", model="claude-opus-5-5",
+                                                     reasoning_effort="high")),
+    )
+    harness = Harness(spec=spec, session_dir=tmp_path, traces_db=tmp_path / "t.db", use_cache=False)
+    responses = [_response("not json", 0.001), _response('{"ok": true}', 0.02)]
+    with patch("armature.nodes.llm.litellm_completion", side_effect=responses):
+        await harness.run({})
+    events = _flush_and_read(harness, reader)
+    cost = next(e for e in events if e["kind"] == "cost")["payload"]
+    assert cost["model"] == "anthropic/claude-opus-5-5"
+    assert (cost["tier"], cost["provider"], cost["requested_effort"]) == ("large", "anthropic", "high")
+    assert cost["escalation_index"] == 1
+    assert cost["cost_usd"] == pytest.approx(0.021)
+    assert [(a["tier"], a["outcome"]) for a in cost["attempts"]] == [("small", "parse_error"), ("large", "ok")]
+
+
+async def test_cost_event_marks_a_cache_hit(reader, tmp_path):
+    async def cached(context):
+        return {"content": "done", "_input_tokens": 1, "_output_tokens": 1, "_cost_usd": 0.0, "_cached": True}
+
+    harness = Harness(spec=_spec(), session_dir=tmp_path, traces_db=tmp_path / "t.db")
+    with patch("armature.nodes.llm.LLMNode.execute", side_effect=cached):
+        await harness.run({})
+    events = _flush_and_read(harness, reader)
+    cost = next(e for e in events if e["kind"] == "cost")["payload"]
+    assert cost["cached"] is True and cost["model"] == "gpt-4o-mini"
 
 
 async def test_on_event_assigned_after_construction_still_forwards(reader, tmp_path):
