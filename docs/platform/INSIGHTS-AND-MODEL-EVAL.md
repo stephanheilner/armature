@@ -440,6 +440,9 @@ this design:
    the effort the CLI reports. Setting it explicitly would change production
    reviews before there is evidence for any value. Experiments vary it
    instead.
-6. **Escalation order.** A failed tier escalates only to higher tiers. The
-   current order also tries lower tiers, which contradicts the documented
-   behavior that `guided_json` escalates to the next tier.
+6. **Escalation order.** A failed tier escalates to higher tiers first,
+   nearest first. Only when every higher tier fails does it fall back to
+   lower tiers, nearest first. The old order jumped from a failed tier to
+   the lowest configured tier. Keeping a downward fallback as the last
+   resort means a stage on the top tier still recovers, and the recorded
+   attribution shows which tier produced the output.
