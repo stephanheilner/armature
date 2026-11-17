@@ -237,6 +237,7 @@ def test_launch_builds_env_from_settings_and_listed_secrets(sqlite_engine, keyri
     assert env["ARMATURE_PACKS_PATH"].split(":")[-1] == "/srv/packs"
     assert env["ARMATURE_TOOLS_URL"] == "http://127.0.0.1:8098" and "ARMATURE_TOOL_TOKEN" not in env
     run_id = call["launch"].run_id
+    assert env["ARMATURE_SERVER_RUN_ID"] == run_id
     assert call["launch"].engine_key == f"{run_id}:{runners.engine_key(keyring, run_id)}"
     assert not {"ARMATURE_ENGINE_KEY", "ARMATURE_ENGINE_FD"} & set(env)
     assert call["args"] == ["--input", "number=7"] and call["label"] == "run" and "timeout" not in call

@@ -45,7 +45,7 @@ from armature.telemetry import get_tracer
 from armature.events import Emitter, NullEmitter
 from armature.events.engine import forward_engine_event
 from armature.events.sign import read_engine_key, sign_engine
-from armature.events.env import child_env
+from armature.events.env import SERVER_RUN_ID_ENV, child_env
 from armature.events.register import register_run, registration_body
 
 
@@ -248,6 +248,8 @@ class Harness:
             if outer_step is not None:
                 self._event_parent_step = outer_step
                 self._events_run_id = os.environ.get("ARMATURE_RUN_ID") or None
+            else:
+                self._events_run_id = os.environ.get(SERVER_RUN_ID_ENV) or None
             return Emitter.from_env()
         server = os.environ.get("ARMATURE_SERVER")
         runner_key = os.environ.get("ARMATURE_RUNNER_KEY")
@@ -310,6 +312,7 @@ class Harness:
         parent_step: str | None = None,
         call_resolver: CallResolver | None = None,
         engine_key: tuple[str, str] | None = None,
+        server_run_id: str | None = None,
     ):
         # A child run in this process signs with the key its parent hands it, under the root run's id. A root run
         # reads its key first, before this process starts anything, so the pipe holding it is closed when it does.
@@ -391,7 +394,8 @@ class Harness:
         self._events: Emitter = emitter if emitter is not None else NullEmitter()
         self._parent_step = parent_step
         self._event_parent_step = parent_step
-        self._events_run_id: str | None = None
+        # A child run in this process shares its parent's emitter, so it takes its parent's server run id too.
+        self._events_run_id: str | None = server_run_id
         self._on_event = on_event
         self._on_token = None   # async (chunk: str)->None; set by service layer for streaming
         self._transcript: list[dict[str, Any]] = []
@@ -676,6 +680,7 @@ class Harness:
                         approved = result.get("approved", True) if isinstance(result, dict) else True
                         await self._record_trace(TraceRecord(
                             run_id=self._run_id,
+                            server_run_id=self._events_run_id,
                             workflow_name=self._spec.name,
                             stage_id=stage.id,
                             role_type="gate",
@@ -700,6 +705,7 @@ class Harness:
                             stage=stage, session_dir=self._session_dir,
                             emitter=self._events, parent_step=stage.id,
                             call_resolver=self._call_resolver, engine_key=self._engine_key,
+                            server_run_id=self._events_run_id,
                         )
                         try:
                             result = await node.execute(context)
@@ -713,6 +719,7 @@ class Harness:
                         node = CallNode(
                             stage=stage, resolver=self._call_resolver, session_dir=self._session_dir,
                             emitter=self._events, parent_step=stage.id, engine_key=self._engine_key,
+                            server_run_id=self._events_run_id,
                         )
                         try:
                             result = await node.execute(context)
@@ -747,6 +754,7 @@ class Harness:
                         self._get_provenance().update({k: f"stage:{stage.id}" for k in result})
                         await self._record_trace(TraceRecord(
                             run_id=self._run_id,
+                            server_run_id=self._events_run_id,
                             workflow_name=self._spec.name,
                             stage_id=stage.id,
                             role_type="agent",
@@ -794,6 +802,7 @@ class Harness:
                         self._get_provenance().update({k: f"stage:{stage.id}" for k in result})
                         await self._record_trace(TraceRecord(
                             run_id=self._run_id,
+                            server_run_id=self._events_run_id,
                             workflow_name=self._spec.name,
                             stage_id=stage.id,
                             role_type="script",
@@ -880,6 +889,7 @@ class Harness:
                         )
                         await self._record_trace(TraceRecord(
                             run_id=self._run_id,
+                            server_run_id=self._events_run_id,
                             workflow_name=self._spec.name,
                             stage_id=stage.id,
                             role_type=stage.role.type.value,
@@ -940,6 +950,7 @@ class Harness:
                                 _fail_model = _agent_node.model if _agent_node else ""
                             await self._traces.record(TraceRecord(
                                 run_id=self._run_id,
+                                server_run_id=self._events_run_id,
                                 workflow_name=self._spec.name,
                                 stage_id=stage.id,
                                 role_type=_fail_role,

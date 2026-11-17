@@ -31,6 +31,7 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 from sqlalchemy import Connection, Engine, and_, func, insert, or_, select, update
 
+from armature.events.env import SERVER_RUN_ID_ENV
 from armature.events.location import LOCATION_KIND_ENV, LOCATION_LABEL_ENV, this_machine
 from armature.events.redact import REDACT_ENV
 from armature.events.summary import summary_patch
@@ -424,7 +425,8 @@ class Bundle:
 
     def env(self) -> dict[str, str]:
         """What the run's environment adds to the host's: settings, then secrets, then the event channel."""
-        env = {**self.settings, **self.secrets, "ARMATURE_EVENTS": self.events, "ARMATURE_EVENTS_TOKEN": self.token}
+        env = {**self.settings, **self.secrets, "ARMATURE_EVENTS": self.events, "ARMATURE_EVENTS_TOKEN": self.token,
+               SERVER_RUN_ID_ENV: self.run_id}
         if self.thread:
             env[THREAD_ENV] = self.thread
         return env

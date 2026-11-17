@@ -10,9 +10,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Resident rule fields and signals.** A resident webhook rule's `inputs`
+  now declare up to 8 scalar fields (`$.path` only) that reach the turn as
+  `_event.fields`, merged over the batch with the newest value winning, and
+  a rule's `signal: <name>` enqueues a named signal so `close_on` closes the
+  instance with no turn and asks its running turn to stop. The rule form
+  sets both and keeps them through a save.
+- `ARMATURE_SERVER_RUN_ID` hands the server's run id to a run the worker,
+  runner, or a test run launches, and each trace row records it as
+  `server_run_id`.
 - `review/record-risk`, `review/record-post`, `review/record-mark`, and `review/is-marked` let a pack that makes its own GitHub calls keep risk, the review, and the mark in the server's database, without a connection. `review/decisions` no longer needs a verified GitHub connection either.
 ### Changed
 
+- A script stage of a run the server launched now gets the server's run id
+  in `ARMATURE_RUN_ID`, where it used to get the engine's local run id.
 - Dashboard sessions now last 24 hours idle and 7 days in all, up from 30 minutes and 12 hours. `session_idle_hours` and `session_max_hours` in `server.yaml` set them, and the session cookie lasts as long as `session_max_hours`.
 - **Sidebar sections.** The web UI sidebar groups its pages into six
   sections: Inbox, Activity, Workflows, Events, Library, and Settings. A

@@ -237,8 +237,9 @@ def test_the_child_process_env_holds_only_the_allowed_names(world, tmp_path, mon
     fake.chmod(0o755)
     runner = Runner(Client("http://127.0.0.1:9", world["key"]), name="envy", capabilities=[], slots=1,
                     work_dir=tmp_path / "work", binary=str(fake))
-    bundle = {"settings": {"REGION": "us-east-1"}, "secrets": {"API_TOKEN": "tok"},
-              "events_url": "https://x/api/events", "run_token": "rt"}
+    bundle = {"settings": {"REGION": "us-east-1", "ARMATURE_SERVER_RUN_ID": "spoofed"},
+              "secrets": {"API_TOKEN": "tok"}, "events_url": "https://x/api/events", "run_token": "rt",
+              "run_id": "srv-1"}
     workdir = tmp_path / "job"
     workdir.mkdir()
     from armature.runner.process import popen
@@ -247,7 +248,8 @@ def test_the_child_process_env_holds_only_the_allowed_names(world, tmp_path, mon
     seen = {line.split("=", 1)[0] for line in (workdir / "run.log").read_text().splitlines() if "=" in line}
     seen -= {"PWD", "SHLVL", "_", "OLDPWD"}
     assert seen == {"PATH", "HOME", "ARMATURE_PACKS_PATH", "REGION", "API_TOKEN", "ARMATURE_EVENTS",
-                    "ARMATURE_EVENTS_TOKEN", "ARMATURE_TOOLS_URL"}
+                    "ARMATURE_EVENTS_TOKEN", "ARMATURE_SERVER_RUN_ID", "ARMATURE_TOOLS_URL"}
+    assert "ARMATURE_SERVER_RUN_ID=srv-1" in (workdir / "run.log").read_text().splitlines()
 
 
 @pytest.mark.parametrize(("memory_mb", "limit"), [(1, 1 << 20), (None, resource.getrlimit(resource.RLIMIT_FSIZE)[0])])

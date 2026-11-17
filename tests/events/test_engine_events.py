@@ -1,3 +1,4 @@
+import contextlib
 import json
 import socket
 import subprocess
@@ -241,6 +242,48 @@ def test_unset_env_leaves_on_event_untouched(monkeypatch, tmp_path):
     assert not harness._events.enabled
     assert harness._on_event is callback
     assert Harness(spec=_spec(), session_dir=tmp_path, traces_db=tmp_path / "t.db")._on_event is None
+
+
+async def _failing_llm(context):
+    raise RuntimeError("model down")
+
+
+@pytest.mark.parametrize("llm", [_llm, _failing_llm])
+async def test_a_server_jobs_traces_carry_its_server_run_id(reader, monkeypatch, tmp_path, llm):
+    from armature.state.traces import TraceStore
+    monkeypatch.delenv("ARMATURE_STEP_ID", raising=False)
+    monkeypatch.setenv("ARMATURE_SERVER_RUN_ID", "srv-7")
+    harness = Harness(spec=_spec(), session_dir=tmp_path, traces_db=tmp_path / "t.db")
+    with patch("armature.nodes.llm.LLMNode.execute", side_effect=llm), contextlib.suppress(Exception):
+        await harness.run({})
+    traces = await TraceStore(tmp_path / "t.db").query_by_run(harness._run_id)
+    assert traces and {t.server_run_id for t in traces} == {"srv-7"}
+    assert [t.success for t in traces if t.stage_id == "lead"] == [llm is _llm]
+
+
+async def test_a_nested_runs_traces_carry_its_parents_server_run_id(reader, monkeypatch, tmp_path):
+    from armature.state.traces import TraceStore
+    monkeypatch.setenv("ARMATURE_STEP_ID", "outer")
+    monkeypatch.setenv("ARMATURE_RUN_ID", "srv-parent")
+    monkeypatch.setenv("ARMATURE_SERVER_RUN_ID", "srv-other")
+    harness = Harness(spec=_spec(), session_dir=tmp_path, traces_db=tmp_path / "t.db")
+    with patch("armature.nodes.llm.LLMNode.execute", side_effect=_llm):
+        await harness.run({})
+    traces = await TraceStore(tmp_path / "t.db").query_by_run(harness._run_id)
+    assert traces and {t.server_run_id for t in traces} == {"srv-parent"}
+
+
+async def test_a_subagents_traces_carry_its_parents_server_run_id(reader, monkeypatch, tmp_path):
+    from armature.state.traces import TraceStore
+    monkeypatch.delenv("ARMATURE_STEP_ID", raising=False)
+    monkeypatch.setenv("ARMATURE_SERVER_RUN_ID", "srv-7")
+    spec = HarnessSpec(name="parent", stages=[Stage(id="delegate", subagent_spec=_child_spec(tmp_path))])
+    harness = Harness(spec=spec, session_dir=tmp_path, traces_db=tmp_path / "t.db")
+    with patch("armature.nodes.llm.LLMNode.execute", side_effect=_llm):
+        await harness.run({})
+    child = await TraceStore(engine_module._GLOBAL_TRACES_DB.expanduser()).query(workflow_name="child")
+    assert {t.stage_id for t in child} == {"inner", "think"}
+    assert {t.server_run_id for t in child} == {"srv-7"}
 
 
 async def test_nested_run_inside_a_step_sends_no_lifecycle(reader, monkeypatch, tmp_path):
