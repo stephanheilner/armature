@@ -59,6 +59,7 @@ CONNECTION_KINDS = ("github_app", "slack", "jira", "linear")
 CONNECTION_STATES = ("unverified", "ok", "error")
 RISK_LEVELS = ("low", "medium", "high")
 FINDING_DECISIONS = ("block", "suggest", "drop", "fixed")
+REVIEW_KINDS = ("full", "incremental", "discuss", "resolve_declined")
 OUTCOME_SOURCES = ("runner", "server")
 GATE_STATES = ("open", "approved", "rejected", "expired", "canceled")
 GATE_VIA = ("web", "slack")
@@ -571,6 +572,11 @@ runs = Table(
     Column("head_sha", String(40)),
     # Where the run executed, as armature.events.location makes it. NULL until known or backfilled.
     Column("location", JSON),
+    # armature.server.rounds derives these from data the server holds. They classify a run and authorize nothing.
+    Column("review_round", Integer),
+    # No foreign key, as with rerun_of: the first run of the previous round.
+    Column("prev_round_run_id", String(36)),
+    Column("review_kind", String(16)),
     Index(None, "team_id", "started_at"),
     Index(None, "status"),
     Index(None, "subject", "started_at"),
@@ -579,6 +585,7 @@ runs = Table(
     CheckConstraint(f"risk IS NULL OR {_in('risk', RISK_LEVELS)}", name="risk"),
     CheckConstraint(f"outcome IS NULL OR {_in('outcome', RUN_OUTCOMES)}", name="outcome"),
     CheckConstraint(f"outcome_source IS NULL OR {_in('outcome_source', OUTCOME_SOURCES)}", name="outcome_source"),
+    CheckConstraint(f"review_kind IS NULL OR {_in('review_kind', REVIEW_KINDS)}", name="review_kind"),
 )
 
 # step_key is parent_step/step_id for a subagent's or nested run's step, so it never merges into the parent's row.
@@ -629,7 +636,11 @@ findings = Table(
     Column("decision", String(16)),
     Column("reason", Text),
     Column("fix_sha", String(40)),
+    Column("blocking", Boolean),
+    # The finding_key of the earliest finding on its pull request that this one restates, else its own.
+    Column("lineage_key", String(64)),
     Index(None, "project_id", "finding_key"),
+    Index(None, "project_id", "lineage_key"),
     CheckConstraint(f"decision IS NULL OR {_in('decision', FINDING_DECISIONS)}", name="decision"),
 )
 

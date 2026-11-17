@@ -307,6 +307,24 @@ def backfill_locations_cmd(config: Path | None = ConfigOption):
     typer.echo(f"Located {total} run{'' if total == 1 else 's'}{f' ({detail})' if detail else ''}.")
 
 
+@server_app.command("backfill-rounds")
+def backfill_rounds_cmd(config: Path | None = ConfigOption):
+    """Re-key findings stored under the old fallback key, then derive each pull request's review rounds, run kinds,
+    heads, and finding lineage from ended runs. Safe to rerun."""
+    from armature.server.db import make_engine
+    from armature.server.rounds import backfill
+
+    cfg = _load(config)
+    engine = make_engine(cfg.database_url)
+    try:
+        counts = backfill(engine)
+    finally:
+        engine.dispose()
+    subjects, rekeyed = counts["subjects"], counts["rekeyed"]
+    typer.echo(f"Derived the review rounds of {subjects} pull request{'' if subjects == 1 else 's'} and re-keyed "
+               f"{rekeyed} finding{'' if rekeyed == 1 else 's'}.")
+
+
 @server_app.command("backfill-candidates")
 def backfill_candidates_cmd(config: Path | None = ConfigOption):
     """Store every finding specialists raised in ended runs, from their step outputs, and match each to the lead's

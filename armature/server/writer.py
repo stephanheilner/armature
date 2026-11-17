@@ -253,18 +253,28 @@ class EventWriter:
     def _write(self, batch: Batch) -> None:
         try:
             self._transact(lambda conn: _apply(conn, batch))
-            return
         except Exception:
             if not self._reachable():
                 raise
             log.exception("run event flush failed with the database up, writing it in parts")
-        self._insert_bisect(batch.events)
-        for run_id, change in batch.runs.items():
+            self._insert_bisect(batch.events)
+            for run_id, change in batch.runs.items():
+                try:
+                    self._transact(lambda conn, r=run_id, c=change: _apply_run(conn, r, c))
+                except Exception:
+                    self.dropped_changes += 1
+                    log.exception("dropping the run, step, and finding changes of run %s", run_id)
+        self._derive_rounds(batch)
+
+    def _derive_rounds(self, batch: Batch) -> None:
+        # After the batch commits, so a sync deriving the same pull request sees these runs as ended.
+        from armature.server import rounds
+        for run_id in [r for r, change in batch.runs.items() if change.end is not None]:
             try:
-                self._transact(lambda conn, r=run_id, c=change: _apply_run(conn, r, c))
+                self._transact(lambda conn, r=run_id: rounds.run_ended(conn, r))
             except Exception:
-                self.dropped_changes += 1
-                log.exception("dropping the run, step, and finding changes of run %s", run_id)
+                # The batch is stored, so a failure here must not send it round again.
+                log.exception("could not derive the review rounds after run %s ended", run_id)
 
     def _insert_bisect(self, events: list[dict[str, Any]]) -> None:
         if not events:

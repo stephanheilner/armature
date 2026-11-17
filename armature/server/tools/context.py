@@ -167,7 +167,8 @@ def findings_md(roots: dict[str, dict[str, Any]], decided: dict[str, Any]) -> st
 
 def _decided(call: Call, repo: str, number: int, ids: list[str]) -> dict[str, Any]:
     """The latest decision on each finding by a run that reviewed this pull request, so another pull request's
-    finding with the same path and claim never stands in for it."""
+    finding with the same path and claim never stands in for it. A row without a decision never hides one. A runner's
+    decisions on the pull request count as well."""
     if not ids or call.engine is None or not call.project_id:
         return {}
     target = f"{repo.lower()}#{number}"
@@ -180,7 +181,7 @@ def _decided(call: Call, repo: str, number: int, ids: list[str]) -> dict[str, An
     titled = select(runs.c.id).where(runs.c.team_id == call.team_id, func.lower(runs.c.subject) == target)
     with call.engine.connect() as conn:
         rows = conn.execute(select(findings).where(findings.c.project_id == call.project_id,
-                                                   findings.c.finding_key.in_(ids),
+                                                   findings.c.finding_key.in_(ids), findings.c.decision.is_not(None),
                                                    or_(findings.c.run_id.in_(called), findings.c.run_id.in_(titled)))
                             .order_by(findings.c.created_at)).all()
     return {row.finding_key: row for row in rows}

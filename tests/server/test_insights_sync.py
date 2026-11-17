@@ -25,6 +25,8 @@ from armature.server.db.schema import (
     gh_review_comments,
     gh_reviews,
     gh_sync_state,
+    run_steps,
+    runs,
     settings,
     tool_calls,
 )
@@ -535,6 +537,45 @@ def test_sync_derives_pushes_classifies_each_and_credits_armature(
         "build", c5, "success", _rows(sqlite_engine, gh_pull_requests)[0].id)
     [comment] = _rows(sqlite_engine, gh_review_comments)
     assert (comment.path, comment.gh_review_id, comment.body_length) == ("src/a.swift", 5001, None)
+
+
+def test_a_review_sync_stores_gives_the_runner_run_that_posted_it_its_head_and_round(
+        sqlite_engine, keyring, clock, vendor, github, tracked, world):
+    head = _sha(3)
+    run_id = new_id()
+    with sqlite_engine.begin() as conn:
+        conn.execute(insert(runs).values(id=run_id, team_id=world.team, project_id=world.project, status="succeeded",
+                                         started_at=clock(), subject="Acme/App#7"))
+        conn.execute(insert(run_steps).values(run_id=run_id, step_key="post", step_id="post", status="succeeded",
+                                              output={"posted": True, "review_id": 6001}))
+    ours = {"databaseId": 6001, "state": "COMMENTED", "submittedAt": "2026-10-20T12:40:00Z", "body": "Armature",
+            "url": "https://github.com/a", "commit": {"oid": head}, "author": ARMATURE_BOT, "comments": {"nodes": []}}
+    github.prs = [_node(7, created="2026-10-19T10:00:00Z", commits=[_commit(head, "2026-10-20T12:00:00Z")],
+                        reviews=[ours])]
+    _only(sqlite_engine, "backfill", clock)
+    assert _service(sqlite_engine, keyring, clock, vendor).tick() == ["ok"]
+    [run] = _rows(sqlite_engine, runs, runs.c.id == run_id)
+    assert (run.head_sha, run.review_round, run.review_kind) == (head, 1, "full")
+
+
+def test_a_failing_round_derivation_never_costs_the_synced_pull_request(
+        sqlite_engine, keyring, clock, vendor, github, tracked, world, monkeypatch):
+    from armature.server import rounds
+
+    def fail(*args):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(rounds, "derive", fail)
+    with sqlite_engine.begin() as conn:
+        conn.execute(insert(runs).values(id=new_id(), team_id=world.team, project_id=world.project,
+                                         status="succeeded", started_at=clock(), subject="Acme/App#7"))
+    ours = {"databaseId": 6001, "state": "COMMENTED", "submittedAt": "2026-10-20T12:40:00Z", "body": "Armature",
+            "url": "https://github.com/a", "commit": {"oid": _sha(3)}, "author": ARMATURE_BOT,
+            "comments": {"nodes": []}}
+    github.prs = [_node(7, created="2026-10-19T10:00:00Z", reviews=[ours])]
+    _only(sqlite_engine, "backfill", clock)
+    assert _service(sqlite_engine, keyring, clock, vendor).tick() == ["ok"]
+    assert [r.gh_review_id for r in _rows(sqlite_engine, gh_reviews)] == [6001]
 
 
 def test_sync_never_duplicates_a_webhook_push_and_only_fills_what_it_lacks(

@@ -43,7 +43,7 @@ GATE_ROLES = ("project_lead", "team_lead", "admin")
 LEAD_GATE_ROLES = ("team_lead", "admin")
 HELD_REASON = "A pull request needs low or medium recorded risk, or a person's approval at the run's gate."
 FIX_HELD_REASON = "A self-heal fix opens its pull request only after a team lead approves it at the run's gate."
-DECISION_FIELDS = ("claim", "body", "title", "path", "line", "severity", "raised_by", "decision", "reason",
+DECISION_FIELDS = ("claim", "body", "title", "path", "line", "severity", "blocking", "raised_by", "decision", "reason",
                    "disposition")
 
 

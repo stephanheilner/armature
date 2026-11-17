@@ -32,7 +32,7 @@ import httpx
 from sqlalchemy import Connection, Engine, select, update
 from sqlalchemy.exc import IntegrityError
 
-from armature.server import broker
+from armature.server import broker, rounds
 from armature.server.crypto import Keyring
 from armature.server.db import utcnow
 from armature.server.db.schema import (
@@ -491,6 +491,7 @@ def _store(job: _Job, node: dict[str, Any], extras: dict[str, dict[str, Any] | N
             defects.add_files(conn, seen.team_id, seen.repo.id, row_id, paths, now)
         collect._link_revert(seen, row_id, pr)
         reverts = _reverted(seen, pr)
+    rounds.pull_request_synced(job.engine, job.repo.team_id, f"{job.repo.full_name}#{values['number']}")
     return _Stored(row_id, node, values["number"], values["state"], reverts)
 
 

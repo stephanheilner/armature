@@ -55,8 +55,9 @@ code. These facts shape the design.
 | Area | Current behavior | Consequence |
 | --- | --- | --- |
 | Findings | `findings` (`armature/server/db/schema.py:592`) stores only the lead's decisions. Raw specialist output lives in `run_steps.output`, which events over the size limit cut down (`armature/events/emitter.py:141`). | Findings the lead dropped silently have no row. |
-| Prior decisions | `armature/server/tools/context.py:167` feeds every `findings` row for a `(project_id, finding_key)` to the live lead as "Last decision". | Any new row in `findings` reaches the real review. Specialist candidates and shadow-arm output must go elsewhere. |
+| Prior decisions | `armature/server/tools/context.py:184` feeds the latest `findings` row with a decision for a `(project_id, finding_key)` on the same pull request to the live lead as "Last decision". That includes rows a runner-registered run recorded on that pull request. | Any new row with a decision in `findings` reaches the real review. Specialist candidates and shadow-arm output must go elsewhere. |
 | Finding identity | `finding_key` is the first 12 hex digits of a SHA-1 of the path and claim (`armature/server/tools/review.py:82`). It isn't scoped to a pull request. | Reworded claims get new keys, and the same claim on two pull requests collides. |
+| Finding lineage | `findings.lineage_key` holds the `finding_key` of the earliest finding on the same pull request and project that a finding restates in an earlier round: the same key, else the same path within 15 lines, or either one without a line, and enough shared words (`armature/server/rounds.py`). Otherwise it holds the finding's own key. The server derives it, and never reads it from a payload. | A reworded claim keeps one lineage across rounds, while `finding_key` stays the GitHub marker ID. |
 | Webhook deliveries | Deleted after 14 days. Payloads over 1 MiB are stored as NULL (`armature/server/webhooks.py:64`, `:83`, `:1093`). | Pull request history must be pulled out into durable rows when it arrives. |
 | PR author | Read only from the delivery payload (`armature/server/subjects.py:137`). | Lost after 14 days. |
 | Review rounds | `review_marks` keeps one row per approved head, and a later run overwrites it (`armature/server/tools/marks.py:221`). | Rounds have to be counted from posted reviews. |
@@ -207,11 +208,32 @@ against the codebase and the process, never against the author.
 ### Counting review rounds
 
 One round is one distinct pull request head that received a posted review.
-For Armature, that is a `github.post-review` or `review.record-post` tool call
-with `posted: true`. For people, it is a `pull_request_review` submitted
+For Armature, that is a live `github.post-review` or `review.record-post` tool
+call with `posted: true`. A run that registers through a runner key and posts
+on its own counts once its `post` step output names a `review_id` that GitHub
+sync stored on the run's own pull request, in its project's repository, under
+a login Armature posts as. For people, it is a `pull_request_review` submitted
 event, counted per reviewer per head. Reruns, superseded jobs, and canceled
 jobs count as attempts, not rounds. Heads that Armature pushed count as
-automatic fix rounds.
+automatic fix rounds. Those arrive with `record-push` in PR 2, so `rounds.py`
+doesn't count them yet.
+
+`armature/server/rounds.py` stores the result on each run: `review_round`, the
+round of the last head it posted, `prev_round_run_id`, the first run of the
+round before, and `review_kind` (`full`, `incremental`, `discuss`, or
+`resolve_declined`), read from its step outputs. A run that posts several heads
+opens a round for each new one. A run that reposts a head gets that head's
+round. The server recomputes a pull request's rounds whenever one of its runs
+ends and whenever sync or a webhook stores its reviews or pushes, each time in
+its own transaction after that write commits, so a round can change after it
+is written. On Postgres an advisory lock per team and pull request serializes
+these passes. These columns classify runs and never authorize a review or a
+mark. The same pass sets `head_sha` on an ended run that has none,
+from the synced review its `post` step names when no other run claims that
+review, or from the head its `resolve` step claims when that is the pull
+request's latest synced push at the run's start. It never replaces a head that
+`review.risk` or `review.record-risk` wrote. `armature server backfill-rounds`
+derives existing runs.
 
 ### Change type
 

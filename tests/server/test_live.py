@@ -239,7 +239,7 @@ def test_ingest_writes_summary_on_run_end(live, world, keyring, clock):
                             "rerun", "can_rerun",
                             "cancelled_by", "error", "subject", "thread", "summary", "last_seq", "dry_run", "kind",
                             "links", "trigger", "outcome", "outcome_source", "risk", "risk_reasons",
-                            "head_sha", "location", "host_run"}
+                            "head_sha", "location", "review_round", "prev_round_run_id", "review_kind", "host_run"}
     assert summary["dry_run"] is False and summary["kind"] == "review"
     assert (summary["status"], summary["error"], summary["workflow"], summary["triggered_by"]) == \
         ("failed", "build broke", "pr-review", "octocat")
@@ -693,6 +693,21 @@ def test_outcome_reaches_the_run_and_its_list_row_but_a_runner_never_sets_risk(l
     assert [(r["outcome"], r["risk"]) for r in listed] == [("pushed", None)]
 
 
+@pytest.mark.parametrize(("column", "value"), [("head_sha", "a" * 40), ("review_round", 1),
+                                               ("prev_round_run_id", "0" * 36), ("review_kind", "full")])
+def test_a_runner_never_sets_a_runs_head_or_review_round(live, world, column, value):
+    http = live.client()
+    run = register(http, world["key"])
+    for sent in ([line("summary", None, **{column: value}), line("summary", None, fields={column: value})],
+                 [line("run_end", None, status="succeeded", **{column: value})]):
+        post(http, run["token"], *sent)
+        live.flush()
+        with live.engine.connect() as conn:
+            assert conn.execute(select(runs.c[column]).where(runs.c.id == run["run_id"])).scalar() is None
+    detail = live.client(world["users"]["viewer"]).get(f"/api/runs/{run['run_id']}").json()["run"]
+    assert detail[column] is None
+
+
 def test_a_server_outcome_is_never_replaced_by_a_runner_summary(live, world):
     from armature.server.writer import server_outcome
     http = live.client()
@@ -780,6 +795,26 @@ def test_server_findings_for_a_run_the_hub_never_held_carry_their_round(live, wo
     with live.engine.connect() as conn:
         assert conn.execute(select(findings.c.step_id).where(findings.c.run_id == run["run_id"])).scalar_one() == \
             "first/decisions"
+
+
+def test_a_finding_without_a_key_is_keyed_as_github_post_review_keys_it_and_says_whether_it_blocks():
+    from armature.server.ingest import finding_row
+    now = datetime(2026, 11, 16, tzinfo=UTC)
+
+    def row(**payload):
+        return finding_row("p", "team_lead", now, {"path": "a.py", "line": 3, "body": "It leaks.", **payload})
+
+    assert row(claim="the handle leaks")["finding_key"] == finding_key({"path": "a.py", "claim": "the handle leaks"})
+    assert row()["finding_key"] == finding_key({"path": "a.py", "body": "It leaks."})
+    message_only = finding_row("p", "team_lead", now, {"path": "a.py", "message": "It leaks."})
+    assert message_only["finding_key"] == finding_key({"path": "a.py", "body": "It leaks."}) != finding_key(
+        {"path": "a.py"})
+    assert row(finding_key="0123456789ab", lineage_key="x")["finding_key"] == "0123456789ab"
+    assert "lineage_key" not in row(lineage_key="x")
+    assert [row(**p)["blocking"] for p in ({"decision": "block"}, {"decision": "suggest"}, {"decision": "drop"},
+                                           {}, {"decision": "suggest", "blocking": True},
+                                           {"decision": "block", "blocking": False}, {"blocking": "yes"})] == [
+        True, False, None, None, True, False, None]
 
 
 def test_findings_keep_the_leads_decision(live, world):

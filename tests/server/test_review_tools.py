@@ -390,6 +390,18 @@ def test_the_leads_decisions_become_the_steps_findings(app, sqlite_engine, world
         "block", "the code shows it", ["correctness", "performance"], "the handle leaks", 3)
 
 
+def test_a_decision_blocks_as_the_lead_said_else_as_its_decision_says(app, sqlite_engine, run):
+    decisions = [{**DECISION, "finding_id": None, "claim": "given", "decision": "suggest", "blocking": True},
+                 {**DECISION, "finding_id": None, "claim": "blocks"},
+                 {**DECISION, "finding_id": None, "claim": "suggests", "decision": "suggest"},
+                 {**DECISION, "finding_id": None, "claim": "drops", "decision": "drop"}]
+    response = tool(app, run, "decisions", "review.decisions", {"repo": REPO, "number": NUMBER,
+                                                                "decisions": decisions})
+    assert response.status_code == 200, response.text
+    assert {r.body: r.blocking for r in _rows(sqlite_engine)} == {"given": True, "blocks": True, "suggests": False,
+                                                                  "drops": None}
+
+
 def _decide(app, run, decisions=(DECISION,), **params):
     return tool(app, run, "decisions", "review.decisions", {"repo": REPO, "number": NUMBER,
                                                             "decisions": list(decisions), **params})
@@ -586,6 +598,34 @@ def test_context_shows_only_this_pull_requests_last_decision_on_a_shared_claim(a
         conn.execute(update(runs).where(runs.c.id == run.id).values(subject=f"{REPO}#{NUMBER}"))
         conn.execute(update(runs).where(runs.c.id == other.id).values(subject=f"{REPO}#{NUMBER + 1}"))
     assert last_decision().startswith("Last decision: suggest")
+
+
+def test_context_takes_a_runner_runs_decision_on_the_same_pull_request_but_never_a_row_without_one(
+        app, sqlite_engine, keyring, clock, world, vendor, run):
+    vendor.comments = [{"id": 31, "user": {"login": vendor.login}, "path": "src/a.swift", "line": 3,
+                        "created_at": "2026-10-27T10:00:00Z", "body": "It leaks.\n\n" + marker("0123456789ab")}]
+    assert _decide(app, run, [{**DECISION, "decision": "suggest"}]).status_code == 200
+    runner = start_run(sqlite_engine, keyring, clock, world, risk=None)
+
+    def runner_finding(decision):
+        clock.advance(seconds=1)
+        with sqlite_engine.begin() as conn:
+            conn.execute(update(runs).where(runs.c.id == runner.id).values(subject=f"{REPO}#{NUMBER}"))
+            conn.execute(insert(findings).values(id=new_id(), run_id=runner.id, project_id=world.project,
+                                                 finding_key="0123456789ab", path="src/a.swift", decision=decision,
+                                                 created_at=clock()))
+
+    def last_decision():
+        response = tool(app, run, "context", "review.context", {"repo": REPO, "number": NUMBER})
+        assert response.status_code == 200, response.text
+        return next(line for line in response.json()["findings"].splitlines() if line.startswith("Last decision"))
+
+    runner_finding(None)
+    assert last_decision().startswith("Last decision: suggest")
+    runner_finding("block")
+    assert last_decision().startswith("Last decision: block")
+    runner_finding(None)
+    assert last_decision().startswith("Last decision: block")
 
 
 def test_context_scopes_decisions_recorded_without_a_number_by_the_runs_subject(app, sqlite_engine, keyring, clock,

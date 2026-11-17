@@ -260,6 +260,36 @@ def test_backfill_locations_marks_unplaceable_runs_unknown_once(tmp_path, monkey
     assert again.exit_code == 0 and "Located 0 runs." in again.output, again.output
 
 
+def test_backfill_rounds_reports_the_subjects_it_derived_and_the_findings_it_rekeyed(tmp_path, monkeypatch):
+    import hashlib
+
+    from sqlalchemy import insert, select
+
+    from armature.server.db import new_id, utcnow
+    from armature.server.db.schema import findings, projects, runs, teams
+    config, result = _init(tmp_path, monkeypatch)
+    assert result.exit_code == 0, result.output
+    engine = make_engine(load_config(config).database_url)
+    team, project, run_id = new_id(), new_id(), new_id()
+    legacy = hashlib.sha256(b"a.py|1|It leaks.").hexdigest()
+    with engine.begin() as conn:
+        conn.execute(insert(teams).values(id=team, name="own", slug="own", created_at=utcnow()))
+        conn.execute(insert(projects).values(id=project, team_id=team, name="app", repo="acme/app",
+                                             created_at=utcnow()))
+        conn.execute(insert(runs).values(id=run_id, team_id=team, project_id=project, status="succeeded",
+                                         started_at=utcnow(), subject="acme/app#1"))
+        conn.execute(insert(findings).values(id=new_id(), run_id=run_id, project_id=project, finding_key=legacy,
+                                             path="a.py", line=1, body="It leaks."))
+    first = CliRunner().invoke(app, ["server", "backfill-rounds", "--config", str(config)])
+    assert first.exit_code == 0, first.output
+    assert "Derived the review rounds of 1 pull request and re-keyed 1 finding." in first.output
+    with engine.connect() as conn:
+        assert len(conn.execute(select(findings.c.finding_key)).scalar_one()) == 12
+    engine.dispose()
+    again = CliRunner().invoke(app, ["server", "backfill-rounds", "--config", str(config)])
+    assert again.exit_code == 0 and "re-keyed 0 findings." in again.output, again.output
+
+
 def test_backfill_candidates_reports_what_it_stored_and_skipped(tmp_path, monkeypatch):
     from sqlalchemy import insert
 

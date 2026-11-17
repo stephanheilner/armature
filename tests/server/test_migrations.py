@@ -1144,3 +1144,52 @@ def test_0034_adds_fix_proposals_and_downgrade_drops_them(db_url):
         assert "fix_proposals" not in inspect(engine).get_table_names()
     finally:
         engine.dispose()
+
+
+def test_0035_adds_review_rounds_and_finding_lineage_and_downgrade_drops_them(db_url):
+    from alembic import command
+
+    from armature.server.db import alembic_config
+    from armature.server.db.schema import findings
+    migrate(db_url, "0034")
+    team_id, run_id, finding_id = new_id(), new_id(), new_id()
+    engine = make_engine(db_url)
+    try:
+        with engine.begin() as conn:
+            stamp = {"at": "2026-11-16 12:00:00"}
+            conn.execute(text("INSERT INTO teams (id, name, created_at) VALUES (:t, 'live', :at)"),
+                         {"t": team_id, **stamp})
+            conn.execute(text("INSERT INTO runs (id, team_id, status, started_at) VALUES (:r, :t, 'succeeded', :at)"),
+                         {"r": run_id, "t": team_id, **stamp})
+            conn.execute(text("INSERT INTO findings (id, run_id, finding_key) VALUES (:f, :r, 'abc')"),
+                         {"f": finding_id, "r": run_id})
+    finally:
+        engine.dispose()
+    migrate(db_url)
+    engine = make_engine(db_url)
+    try:
+        insp = inspect(engine)
+        added = {c["name"]: c for c in insp.get_columns("runs")}
+        assert all(added[name]["nullable"] for name in ("review_round", "prev_round_run_id", "review_kind"))
+        assert ["project_id", "lineage_key"] in [ix["column_names"] for ix in insp.get_indexes("findings")]
+        with engine.begin() as conn:
+            assert conn.execute(select(runs.c.review_round, runs.c.prev_round_run_id, runs.c.review_kind)).one() == \
+                (None, None, None)
+            assert conn.execute(select(findings.c.blocking, findings.c.lineage_key)).one() == (None, None)
+            conn.execute(update(runs).values(review_round=2, prev_round_run_id=new_id(), review_kind="incremental"))
+            conn.execute(update(findings).values(blocking=False, lineage_key="abc"))
+            assert conn.execute(select(findings.c.blocking)).scalar_one() is False
+            with pytest.raises(CHECK_FAILED), conn.begin_nested():
+                conn.execute(update(runs).values(review_kind="partial"))
+    finally:
+        engine.dispose()
+    command.downgrade(alembic_config(db_url), "0034")
+    engine = make_engine(db_url)
+    try:
+        insp = inspect(engine)
+        assert not {"review_round", "prev_round_run_id", "review_kind"} & {c["name"] for c in insp.get_columns("runs")}
+        assert not {"blocking", "lineage_key"} & {c["name"] for c in insp.get_columns("findings")}
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT id FROM findings")).scalars().all() == [finding_id]
+    finally:
+        engine.dispose()

@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import logging
 import math
@@ -95,6 +94,8 @@ RUNNER_KEY = re.compile(r"\bark_[\w-]{40,}")
 TOKEN_SHAPES = re.compile(r"\b(?:atg_[\w.-]{20,}|gh[opsur]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|xox[abeoprs]-[\w-]{10,}"
                           r"|xapp-[\w-]{10,}|lin_api_\w{20,})")
 SURROGATE = re.compile("[\ud800-\udfff]")
+# A finding's blocking flag when its payload gives none. Other decisions say nothing about it.
+DECISION_BLOCKS = {"block": True, "suggest": False}
 STRIPPED = ("run_id", "team_id", "token", "eid")
 STEP_STATUS = {"step_start": "running", "step_end": "succeeded", "step_failed": "failed",
                "step_skipped": "skipped"}
@@ -301,7 +302,8 @@ def run_columns() -> list:
             runs.c.started_at, runs.c.finished_at, runs.c.cost_usd, runs.c.input_tokens, runs.c.output_tokens,
             runs.c.rerun_of, runs.c.cancelled_by, runs.c.error, runs.c.subject, runs.c.thread, runs.c.summary,
             runs.c.outcome, runs.c.outcome_source, runs.c.risk, runs.c.risk_reasons, runs.c.head_sha,
-            runs.c.location, HOST_RUN.label("host_run")]
+            runs.c.location, runs.c.review_round, runs.c.prev_round_run_id, runs.c.review_kind,
+            HOST_RUN.label("host_run")]
 
 
 def run_query():
@@ -354,13 +356,13 @@ def finding_row(project_id: str | None, step_id: str | None, now: datetime, payl
     body = _text(payload.get("body") or payload.get("message") or payload.get("claim"), 60_000)
     line = payload.get("line")
     line = line if isinstance(line, int) and not isinstance(line, bool) and 0 <= line < 2 ** 31 else None
-    key = _text(payload.get("finding_key") or payload.get("id"), 64)
-    if key is None:
-        key = hashlib.sha256(f"{path}|{line}|{body}".encode()).hexdigest()[:64]
+    key = _text(payload.get("finding_key") or payload.get("id"), 64) or review.finding_key(
+        {"path": path, "claim": payload.get("claim"), "body": body})
     disposition = _text(payload.get("disposition"), 32)
     decision = payload.get("decision")
     if decision not in FINDING_DECISIONS:
         decision = "drop" if disposition in ("drop_rebutted", "resolved") else None
+    blocking = payload.get("blocking")
     raised_by = payload.get("raised_by") if isinstance(payload.get("raised_by"), list) else []
     raised_by = [r for r in (_text(r, 64) for r in raised_by[:MAX_RAISED_BY]) if r]
     fix_sha = payload.get("fix_sha")
@@ -368,7 +370,8 @@ def finding_row(project_id: str | None, step_id: str | None, now: datetime, payl
             "severity": _text(payload.get("severity"), 16), "disposition": disposition,
             "title": _text(payload.get("title"), 2000), "body": body, "step_id": step_id, "created_at": now,
             "raised_by": raised_by or None, "decision": decision, "reason": _text(payload.get("reason"), 2000),
-            "fix_sha": fix_sha if isinstance(fix_sha, str) and SHA.fullmatch(fix_sha) else None}
+            "fix_sha": fix_sha if isinstance(fix_sha, str) and SHA.fullmatch(fix_sha) else None,
+            "blocking": blocking if isinstance(blocking, bool) else DECISION_BLOCKS.get(decision)}
 
 
 def candidate_row(team_id: str, project_id: str | None, key: str, step_id: str, now: datetime,
@@ -451,7 +454,8 @@ def store_findings(engine: Engine, keyring: Keyring, run_id: str, step_id: str, 
 
 
 # The run fields only server code writes, which a live run's in-memory summary takes from the row.
-SERVER_FIELDS = ("outcome", "outcome_source", "risk", "risk_reasons", "head_sha")
+SERVER_FIELDS = ("outcome", "outcome_source", "risk", "risk_reasons", "head_sha", "review_round", "prev_round_run_id",
+                 "review_kind")
 
 
 class LiveHub:

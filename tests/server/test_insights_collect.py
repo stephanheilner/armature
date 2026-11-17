@@ -490,6 +490,21 @@ def test_armatures_reviews_are_credited_to_armature_not_the_login(sqlite_engine,
     assert len(_rows(sqlite_engine, person_identities, kind="armature")) == 1
 
 
+def test_a_review_delivery_gives_the_runner_run_that_posted_it_its_head_and_round(sqlite_engine, lead, hook, world,
+                                                                                    clock, tracked):
+    from armature.server.db.schema import run_steps
+    _cli_connection(sqlite_engine, world.team, clock)
+    run_id = new_id()
+    with sqlite_engine.begin() as conn:
+        conn.execute(insert(runs).values(id=run_id, team_id=world.team, project_id=world.project, status="succeeded",
+                                         started_at=clock(), subject="Acme/App#12"))
+        conn.execute(insert(run_steps).values(run_id=run_id, step_key="post", step_id="post", status="succeeded",
+                                              output={"posted": True, "review_id": 7001}))
+    _send(lead, hook, "pull_request_review", _review_event(7001, CLI), "d-1")
+    run = _one(sqlite_engine, runs, id=run_id)
+    assert (run.head_sha, run.review_round, run.review_kind) == (HEAD, 1, "full")
+
+
 def test_a_review_call_recorded_after_its_webhook_claims_the_review(sqlite_engine, lead, hook, world, clock,
                                                                      tracked):
     from armature.server.insights import attribution

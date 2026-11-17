@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import Connection, Engine, Table, and_, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
+from armature.server import rounds
 from armature.server.db import new_id
 from armature.server.db.schema import connections as connection_rows
 from armature.server.db.schema import (
@@ -59,6 +60,8 @@ class _Seen:
     repo: Any
     now: datetime
     bots: frozenset[str]
+    # The numbers of the pull requests this delivery stored a review or push for.
+    touched: set[int] = field(default_factory=set)
 
     def person(self, user: Any) -> str | None:
         return people.person_for(self.conn, self.team_id, user, self.now, self.bots)
@@ -189,6 +192,7 @@ def _push_row(seen: _Seen, pr_row_id: str, number: int, before: Any, after: Any,
                else person, "actor_source": attribution.ARMATURE if ours else attribution.GITHUB,
                "pushed_at": at or seen.now, "source": source, "created_at": seen.now}
     key = {"pr_row_id": pr_row_id, "after_sha": after}
+    seen.touched.add(number)
     if source == "sync":
         # A row already there wins. Sync only fills in what it lacks.
         _upsert(seen.conn, gh_pushes, key, {"forced": forced}, created={**created, "base_sha": base},
@@ -277,6 +281,7 @@ def _review(seen: _Seen, payload: dict[str, Any]) -> None:
     guard = None if values["state"] == "dismissed" else gh_reviews.c.state != "dismissed"
     _upsert(seen.conn, gh_reviews, {"team_id": seen.team_id, "gh_review_id": review_id}, values,
             created={"created_at": seen.now}, guard=guard)
+    seen.touched.add(_dict(payload.get("pull_request"))["number"])
 
 
 def _review_comment(seen: _Seen, payload: dict[str, Any]) -> None:
@@ -400,6 +405,10 @@ def collect(engine: Engine, hook: Any, event: str | None, payload: Any, now: dat
                 log.warning("skipped a GitHub %s delivery to webhook %s: its installation is not the connection's",
                             event, hook.id)
                 return
-            HANDLERS[event](_Seen(conn, hook.team_id, repo, now, people.bot_logins(conn, hook.team_id)), payload)
+            seen = _Seen(conn, hook.team_id, repo, now, people.bot_logins(conn, hook.team_id))
+            HANDLERS[event](seen, payload)
+        # After the commit, in transactions of their own, so the rounds read what this delivery stored.
+        for number in sorted(seen.touched):
+            rounds.pull_request_synced(engine, seen.team_id, seen.target(number))
     except Exception as exc:
         log.error("collecting a GitHub %s delivery to webhook %s failed: %s", event, hook.id, type(exc).__name__)
