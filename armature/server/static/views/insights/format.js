@@ -88,11 +88,11 @@ export function short(value, unit, digits = 1) {
 }
 
 // The change from the previous period: direction of the number, whether that is good, and the words for it.
-export function delta(value, previous, measure, days) {
+// period names what previous covers when it isn't the previous `days` days, such as "the day before".
+export function delta(value, previous, measure, days, period = `the previous ${days} days`) {
   if (!isNum(value) || !isNum(previous) || !measure) return null;
   const now = Number(value);
   const before = Number(previous);
-  const period = `the previous ${days} days`;
   let amount;
   let spoken;
   if (measure.change === 'percent' && before >= 10) {

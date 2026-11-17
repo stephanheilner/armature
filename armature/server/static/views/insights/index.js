@@ -17,9 +17,10 @@ const SCREENS = {
   fixes: () => import('./fixes.js'),
   pr: () => import('./pr.js'),
   prs: () => import('./prs.js'),
+  report: () => import('./report.js'),
 };
 
-const TAB_OF = { '': 'overview', repo: 'repos', repos: 'repos', people: 'people', person: 'people', findings: 'findings', models: 'models', fixes: 'fixes' };
+const TAB_OF = { '': 'overview', repo: 'repos', repos: 'repos', people: 'people', person: 'people', findings: 'findings', models: 'models', fixes: 'fixes', report: 'report' };
 const TEAM_KEY = 'armature-insights-team';
 const REPO_KEY = 'armature-insights-repo';
 export const DAYS = [7, 30, 90];
@@ -86,6 +87,7 @@ export function linker({ team, teams, repos }) {
     findings: (params = {}) => make('findings', [], repoParam(params)),
     models: (params = {}) => make('models', [], params),
     fixes: (params = {}) => make('fixes', [], params),
+    report: (params = {}) => make('report', [], params),
     // By repo and number, so a pull request's address reads like GitHub's. A repo outside the list falls back to the id.
     pr: (pr) => {
       const repo = repoById(pr?.repo_id);
@@ -95,7 +97,7 @@ export function linker({ team, teams, repos }) {
   };
 }
 
-function tabs(sub, links, { lead, waiting, query }) {
+function tabs(sub, links, { lead, admin, waiting, query }) {
   const current = sub === 'prs' ? (query.get('category') ? 'findings' : 'repos') : TAB_OF[sub];
   const items = [
     ['overview', 'Overview', links.overview()],
@@ -104,6 +106,7 @@ function tabs(sub, links, { lead, waiting, query }) {
     ['findings', 'Findings', links.findings()],
     ['models', 'Models', links.models()],
     lead ? ['fixes', 'Fixes', links.fixes()] : null,
+    admin ? ['report', 'Daily report', links.report()] : null,
   ].filter(Boolean);
   return element('nav', { class: 'in-tabs', 'aria-label': 'Insights pages' }, items.map(([id, label, href]) => element('a', {
     class: 'in-tab', href, 'aria-current': id === current ? 'page' : null,
@@ -175,19 +178,20 @@ export async function render(root, { args, query, signal }) {
     root.append(element('div', { class: 'in-head' }, element('h1', { class: 'in-question' }, 'Insights')), errorState('your teams', err, () => location.reload()));
     return;
   }
-  if (!teams.length) {
+  // The daily report covers the whole server, so an admin on no team still reads it.
+  if (!teams.length && sub !== 'report') {
     root.append(header({ question: 'How is the team doing?', answer: 'You aren’t on a team yet.' }).node,
       emptyState('Insights shows a team’s pull requests, reviews, and findings. Ask an admin to add you to a team.'));
     return;
   }
   const wanted = query.get('team') || recall(TEAM_KEY);
-  const team = teams.find((option) => option.id === wanted) || teams[0];
-  remember(TEAM_KEY, team.id);
-  const lead = canManageTeam(team.id);
-  const [repos, fixes] = await Promise.all([
+  const team = teams.find((option) => option.id === wanted) || teams[0] || null;
+  if (team) remember(TEAM_KEY, team.id);
+  const lead = Boolean(team) && canManageTeam(team.id);
+  const [repos, fixes] = team ? await Promise.all([
     api(`/api/teams/${encodeURIComponent(team.id)}/insights/repos`).then((payload) => listOf(payload, 'repos')).catch(() => []),
     lead ? api(`/api/teams/${encodeURIComponent(team.id)}/insights/fixes?status=waiting`).catch(() => null) : null,
-  ]);
+  ]) : [[], null];
   const links = linker({ team, teams, repos });
   const slots = repoSlots(repos);
   const waiting = (fixes?.waiting || []).length;
@@ -197,7 +201,7 @@ export async function render(root, { args, query, signal }) {
     remember(TEAM_KEY, picked);
     location.hash = hashFor('insights', sub === 'person' || sub === 'pr' ? [] : args, { team: picked });
   };
-  root.append(tabs(sub, links, { lead, waiting, query }), body);
+  root.append(tabs(sub, links, { lead, admin: isAdmin(), waiting, query }), body);
 
   if (!loadScreen) {
     body.append(header({ question: 'Page not found', answer: 'No such Insights page.' }).node, element('p', { class: 'in-empty' }, element('a', { class: 'in-link', href: links.overview() }, 'Open the overview')));
@@ -206,6 +210,11 @@ export async function render(root, { args, query, signal }) {
   if (sub === 'fixes' && !lead) {
     body.append(header({ question: 'What fixes are waiting on me?', answer: 'Fixes are approved by team leads.' }).node,
       noPermission('Ask an admin for the team lead role to approve fixes.'));
+    return;
+  }
+  if (sub === 'report' && !isAdmin()) {
+    body.append(header({ question: 'What did Armature learn yesterday?', answer: 'The daily report covers every team.' }).node,
+      noPermission('Only admins read the daily report.'));
     return;
   }
   const screen = await loadScreen();
@@ -230,7 +239,7 @@ export async function render(root, { args, query, signal }) {
     },
   };
   reload = reloader(body, (fresh) => screen.render(fresh, ctx), signal);
-  if (!repos.length && screen.QUESTION && sub !== 'fixes' && sub !== 'models') {
+  if (!repos.length && screen.QUESTION && sub !== 'fixes' && sub !== 'models' && sub !== 'report') {
     const track = canTrack(team.id) ? element('a', { class: 'in-button', href: '#/repos' }, 'Track a repo') : null;
     const switcher = ctx.teamControl();
     body.append(header({ question: screen.QUESTION, answer: 'No repos are tracked yet.', filterBar: switcher ? filters(switcher) : null }).node,

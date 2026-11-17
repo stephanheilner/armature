@@ -81,6 +81,8 @@ Every new table follows these rules:
 
 - `team_id` is `NOT NULL`, so `rbac.scope_clause` (`armature/server/rbac.py:108`)
   can filter it.
+  `daily_reports` is the one exception. It holds a single instance-wide
+  report per day, and only an admin reads it, as with `settings`.
 - GitHub database IDs are `BigInteger`, and every column in a unique
   constraint is `NOT NULL`, because NULLs never collide.
 - Rows are keyed on GitHub's immutable IDs, never on a delivery, so a webhook
@@ -365,6 +367,52 @@ The server enforces these guards, whatever the workflow says:
 A merged fix shows how often its pattern was flagged in the 30 days before
 the merge and since.
 
+### Daily report
+
+Each morning an admin can read what Armature learned the day before, across
+every team and workflow, on the Insights Daily report tab and as a file on
+disk. The insights jobs daemon builds it on its first tick at least 2 hours
+after the previous day ends in `display.timezone`, so the day's last runs
+have finished. Every query is bounded by that day's start and the next day's
+start, so a day that changes daylight saving time is 23 or 25 hours.
+
+The `daily_reports` row for the day is the only marker that the day is done.
+A failed build stores nothing and retries on the next tick, and a second
+server's insert loses on the unique day. The row records how many of the
+day's runs were still open at build time.
+
+The report has these sections:
+
+- Headline: runs, cost, and failures against the day before and the 7-day
+  average, by workflow, plus a per-model breakdown of `llm_calls`. Cost comes
+  from `runs.cost_usd` only, and it shows even when `display.show_cost` is
+  false, because only an admin reads the report.
+- Findings: step errors grouped by their first line, failing workflows, the
+  slowest and costliest runs, dry runs that left no finding and no artifact,
+  and review churn from the round and lineage columns. A late catch is a
+  finding first raised in round 2 or later. A repeat restates an earlier one.
+- Learned: plain takeaways from those numbers, each citing them. No model is
+  called.
+- Changes: deploy log lines and the live commit, workflow and document
+  versions with author and note, the names of changed trigger, webhook rule,
+  and setting keys (never their values), and which configured files changed.
+
+Free text is redacted before it's stored. Comparison runs count nowhere.
+
+`reports` in the server config file sets where the files go and what the
+report reads from the host. Only the config file sets it.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `reports.dir` | `~/armature-reports` | Folder for `YYYY-MM-DD.html`. It must be a directory this user owns with mode 0700. Each file is written 0600. |
+| `reports.roots` | none | Directories whose files are fingerprinted by sha256. Symlinks, `ops.env`, `secrets/`, `.git/`, and `__pycache__/` are skipped. |
+| `reports.deploy_log` | none | A deploy log whose lines start `YYYY-MM-DD HH:MM:SS` in the display zone |
+| `reports.live_sha` | none | A file holding the live commit |
+
+The file is self-contained HTML with no script, written once when the row is
+stored, and kept. Each fingerprint is compared with the newest earlier
+report's, and the first report is the baseline.
+
 ## Model evaluation
 
 ### Recording what actually ran
@@ -507,6 +555,7 @@ same rule to the interactive agent team.
 | `finding-patterns` | Workflow | Weekly schedule |
 | `self-heal` | Built-in workflow | Weekly, for each team's biggest patterns |
 | `model-eval` | Server code plus arm mode | Sampled code-review runs |
+| Daily report | Server code | Insights jobs tick, once per local day, 2 hours after the day ends |
 | Insights pages | Server UI | Extends the subject and trends pages (`armature/server/static/views/subject.js`, `trends.js`) |
 
 One copy of each workflow serves every repository, with the repository as an

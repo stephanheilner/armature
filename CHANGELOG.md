@@ -10,6 +10,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Daily report.** Each morning the insights jobs daemon builds what
+  Armature learned the day before across every workflow, and what changed
+  in Armature and in each workflow's run configuration (migration 0036,
+  `daily_reports`). Admins read it on the Insights Daily report tab, and it's
+  written as a self-contained HTML file to `reports.dir`, by default
+  `~/armature-reports`. Cost always shows in it, even with
+  `display.show_cost` off. `reports.roots`, `reports.deploy_log`, and
+  `reports.live_sha` in the config file say what it fingerprints and reads.
 - **Resident rule fields and signals.** A resident webhook rule's `inputs`
   now declare up to 8 scalar fields (`$.path` only) that reach the turn as
   `_event.fields`, merged over the batch with the newest value winning, and

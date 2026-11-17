@@ -186,7 +186,9 @@ Its scripts move with little change, because packs still run through
 
 ## Data model
 
-Every table except `users` and `settings` belongs to a team. Ids are UUIDs
+Every table except `users`, `settings`, and `daily_reports` belongs to a team.
+`daily_reports` holds one instance-wide report per day that only an admin
+reads, so it has no team scope. Ids are UUIDs
 stored as strings, which keeps them portable across backends. Tables are
 SQLAlchemy Core definitions with one module of query functions per area.
 

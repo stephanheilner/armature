@@ -30,6 +30,7 @@ from armature.server.app import (
     routes_live,
     routes_oidc,
     routes_packs,
+    routes_reports,
     routes_repos,
     routes_residents,
     routes_runner,
@@ -73,7 +74,8 @@ def create_app(cfg: ServerConfig, engine: Engine, keyring: Keyring, *, clock: Ca
     envs = environments.EnvironmentService(engine, keyring, cfg, clock=clock)
     scheduler = pollers.Scheduler(engine, keyring, clock=clock, transport=lambda: app.state.vendor_transport)
     syncer = github_sync.SyncService(engine, keyring, clock=clock, transport=lambda: app.state.vendor_transport)
-    insights = insights_jobs.Jobs(engine, keyring, clock=clock, transport=lambda: app.state.vendor_transport)
+    insights = insights_jobs.Jobs(engine, keyring, clock=clock, transport=lambda: app.state.vendor_transport,
+                                  reports=cfg.reports)
     comparisons = insights_arms.Arms(engine, keyring, clock=clock)
 
     @asynccontextmanager
@@ -138,7 +140,7 @@ def create_app(cfg: ServerConfig, engine: Engine, keyring: Keyring, *, clock: Ca
                    routes_actions.router, routes_status.router, routes_webhooks.router, routes_jobs.router,
                    routes_environments.router, routes_connections.router, routes_tools.router, routes_gates.router,
                    routes_conversations.router, routes_residents.router, routes_triggers.router,
-                   routes_repos.router,
+                   routes_repos.router, routes_reports.router,
                    routes_insights.router, static.router):
         app.include_router(router, prefix=base)
 

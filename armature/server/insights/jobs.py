@@ -1,7 +1,9 @@
 """The daily labeling of findings, review comments, and change types, the weekly clustering of findings, the weekly
-model recommendations, and the weekly fix proposals, run per team by a daemon like the trigger scheduler.
+model recommendations, and the weekly fix proposals, run per team by a daemon like the trigger scheduler, plus the
+instance-wide daily report.
 
-Each team's next run of each job is a settings row. A server claims a due slot by moving its next run forward with a
+The daily report's row is its own done marker, so a failed build retries on the next tick. Each team's next run of
+each job is a settings row. A server claims a due slot by moving its next run forward with a
 compare-and-set on updated_at, so two servers never run one team's job at once. Tests call tick() themselves.
 """
 from __future__ import annotations
@@ -10,20 +12,23 @@ import logging
 import threading
 from collections import defaultdict
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from functools import partial
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 from sqlalchemy import Connection, Engine, delete, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
-from armature.server import broker, llm
+from armature.server import broker, display, llm
+from armature.server.config import ReportsConfig
 from armature.server.crypto import Keyring
 from armature.server.db import new_id, utcnow
 from armature.server.db.schema import (
     cluster_members,
     clusters,
+    daily_reports,
     finding_candidates,
     labels,
     settings,
@@ -36,6 +41,8 @@ from armature.server.insights import (
     labeling,
     metrics,
     proposals,
+    report,
+    report_file,
     scoring,
     taxonomy,
 )
@@ -214,13 +221,38 @@ def cluster(engine: Engine, team_id: str, now: datetime) -> dict[str, int]:
     return {"clusters": kept, "removed": len(gone), "labeled": len(rows)}
 
 
+def daily_report(engine: Engine, cfg: ReportsConfig, now: datetime) -> date | None:
+    """Build and store the previous local day's report once that day has been over for report.MARGIN, then write its
+    file. Returns the day it stored, or None when it was early, already stored, or another server stored it first."""
+    with engine.connect() as conn:
+        zone = ZoneInfo(display.load(conn)["timezone"])
+        day = report.target_day(now, zone)
+        if not report.due(now, day, zone) or conn.execute(
+                select(daily_reports.c.id).where(daily_reports.c.day == day)).first() is not None:
+            return None
+        data = report.build(conn, day, cfg)
+    try:
+        with engine.begin() as conn, conn.begin_nested():
+            conn.execute(insert(daily_reports).values(id=new_id(), day=day, data=data, created_at=now))
+    except IntegrityError:
+        return None
+    try:
+        report_file.write(cfg.dir, day, report_file.render(data))
+    except (OSError, report_file.Unsafe) as exc:
+        log.error("the daily report for %s is stored but its file wasn't written: %s", day, exc)
+    return day
+
+
 class Jobs:
-    """Every ``interval`` seconds, runs each team's due labeling, clustering, recommendation, and fix slots in turn."""
+    """Every ``interval`` seconds, builds the daily report when it's due, then runs each team's due labeling,
+    clustering, recommendation, and fix slots in turn."""
 
     def __init__(self, engine: Engine, keyring: Keyring, *, clock: Callable[[], datetime] = utcnow,
-                 interval: float = TICK_S, transport: Callable[[], httpx.BaseTransport | None] = lambda: None):
+                 interval: float = TICK_S, transport: Callable[[], httpx.BaseTransport | None] = lambda: None,
+                 reports: ReportsConfig | None = None):
         self.engine = engine
         self.keyring = keyring
+        self.reports = reports or ReportsConfig()
         self.interval = interval
         self._clock = clock
         self._transport = transport
@@ -246,6 +278,10 @@ class Jobs:
             self._stop.wait(self.interval)
 
     def tick(self) -> None:
+        try:
+            daily_report(self.engine, self.reports, self._clock())
+        except Exception as exc:
+            log.error("the daily report failed: %s", type(exc).__name__)
         with self.engine.connect() as conn:
             team_ids = list(conn.execute(select(teams.c.id).order_by(teams.c.id)).scalars())
         for team_id in team_ids:

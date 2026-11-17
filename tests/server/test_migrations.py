@@ -1193,3 +1193,36 @@ def test_0035_adds_review_rounds_and_finding_lineage_and_downgrade_drops_them(db
             assert conn.execute(text("SELECT id FROM findings")).scalars().all() == [finding_id]
     finally:
         engine.dispose()
+
+
+def test_0036_adds_daily_reports_and_downgrade_drops_it(db_url):
+    from datetime import date
+
+    from alembic import command
+
+    from armature.server.db import alembic_config
+    from armature.server.db.schema import daily_reports
+    migrate(db_url)
+    engine = make_engine(db_url)
+    try:
+        insp = inspect(engine)
+        columns = {c["name"]: c for c in insp.get_columns("daily_reports")}
+        assert set(columns) == {"id", "day", "data", "created_at"}
+        assert not columns["day"]["nullable"] and not columns["created_at"]["nullable"]
+        assert [u["column_names"] for u in insp.get_unique_constraints("daily_reports")] == [["day"]]
+        assert insp.get_foreign_keys("daily_reports") == []
+        with engine.begin() as conn:
+            row = {"day": date(2026, 11, 16), "data": {"version": 1}, "created_at": utcnow()}
+            conn.execute(insert(daily_reports).values(id=new_id(), **row))
+            with pytest.raises(IntegrityError), conn.begin_nested():
+                conn.execute(insert(daily_reports).values(id=new_id(), **row))
+            assert conn.execute(select(daily_reports.c.day, daily_reports.c.data)).one() == \
+                (date(2026, 11, 16), {"version": 1})
+    finally:
+        engine.dispose()
+    command.downgrade(alembic_config(db_url), "0035")
+    engine = make_engine(db_url)
+    try:
+        assert "daily_reports" not in inspect(engine).get_table_names()
+    finally:
+        engine.dispose()

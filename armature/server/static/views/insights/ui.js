@@ -74,12 +74,12 @@ export function header({ question, answer, scope, filterBar, who }) {
 
 // The number before the chart: label, value with unit, delta with its period, and an optional sparkline.
 // none names an empty value ("None yet") and drops the delta, for a measure where zero means nothing has happened.
-export function tile({ measure, value, previous, days, series = null, selected = null, href = null, ref = null, onSelect = null, id = null, none = null }) {
+export function tile({ measure, value, previous, days, period = null, series = null, selected = null, href = null, ref = null, onSelect = null, id = null, none = null }) {
   const describe = nextId('in-tile-desc');
   const loadingValue = value === undefined;
   const isNone = Boolean(none) && !loadingValue && !(Number(value) > 0);
   const shown = figure(value, measure.unit, measure.digits);
-  const change = loadingValue ? null : delta(value, previous, measure, days);
+  const change = loadingValue ? null : delta(value, previous, measure, days, period || undefined);
   const isTab = selected !== null;
   const tag = isTab ? 'button' : href ? 'a' : 'div';
   const node = element(tag, {
@@ -97,7 +97,7 @@ export function tile({ measure, value, previous, days, series = null, selected =
     const tone = change.dir === 'flat' ? 'is-flat' : change.good ? 'is-good' : 'is-bad';
     node.append(element('span', { class: 'in-delta', 'aria-hidden': 'true' },
       element('span', { class: `in-change ${tone}` }, change.dir === 'up' ? arrowUp() : change.dir === 'down' ? arrowDown() : null, change.text),
-      element('span', { class: 'in-delta-period' }, `vs previous ${days} days`)));
+      element('span', { class: 'in-delta-period' }, `vs ${period || `previous ${days} days`}`)));
     spoken = change.sr;
   } else if (isNum(value)) {
     node.append(element('span', { class: 'in-delta' }, 'Not enough history to compare yet.'));

@@ -356,3 +356,86 @@ test('in progress, done, and declined fixes say where each stands', () => {
   const [opened] = fixesScreen.fixList([{ ...WAITING, state: 'opened', pr: { number: 958, url: 'https://github.com/acme/x/pull/958' }, updated_at: new Date().toISOString() }], 'in_progress', context()).children;
   assert.ok(words(opened).includes('Draft pull request #958 · Open as a draft, opened today.'));
 });
+
+const reportScreen = await import(new URL('views/insights/report.js', STATIC));
+const { tile } = await import(new URL('views/insights/ui.js', STATIC));
+const REPORT = {
+  version: 1, day: '2026-11-16', zone: 'America/Denver', open_runs: 1,
+  headline: {
+    runs: { value: 160, previous: 140, avg_7d: 150 }, cost_usd: { value: 776.25, previous: 700, avg_7d: 650 }, failed: { value: 2, previous: 0, avg_7d: 1 }, finished: 158,
+    by_workflow: [{ workflow: 'code-review', runs: 103, cost_usd: 605.75, p50: 600, p90: 959 }],
+    models: [{ model: 'claude-opus-5-5', calls: 1267, cost_usd: 776.23 }],
+    series: { days: ['2026-11-15', '2026-11-16'], workflows: ['code-review'], runs: [140, 160], cost_usd: [700, 776.25], runs_by_workflow: { 'code-review': [140, 160] }, spend_by_workflow: { 'code-review': [700, 776.25] } },
+  },
+  findings: {
+    errors: [{ pattern: 'JSON parse failed at offset #', count: 5, runs: 5, workflows: ['code-review'] }],
+    failing: [], slowest: [{ run_id: 'r1', workflow: 'code-review', subject: 'acme/app#12', seconds: 959 }], costliest: [], dry: { runs: 42, empty: 42, by_workflow: [{ workflow: 'code-review-next', runs: 42 }] },
+    churn: { prs: 1, multi_round: 1, max_rounds: 6, findings: 3, blocking: 1, non_blocking: 2, repeats: 1, late: 1,
+      top: [{ subject: 'acme/app#12', rounds: 6, runs: 6, title: '<img src=x onerror=alert(1)>', link: { repo: 'acme/app', number: 12, url: 'https://github.com/acme/app/pull/12' } },
+        { subject: 'evil', rounds: 2, runs: 2, link: { repo: 'x', number: 1, url: 'javascript:alert(1)//github.com/a/b/pull/1' } }] },
+  },
+  learned: [{ section: 'headline', text: '160 runs, up 7% on the 7-day average of 150.' }],
+  changes: { deploys: { lines: [{ at: '2026-11-16T10:09:00-07:00', line: 'live: be3bbbe' }], live_sha: 'be3bbbe' }, versions: [], config: [{ at: '2026-11-16T16:00:00+00:00', action: 'trigger.update', keys: ['config.cron'] }], fingerprint: { baseline: true, files: 12 } },
+};
+
+function reportContext(responses) {
+  const asked = [];
+  return { ctx: { ...context({ api: async (path) => { asked.push(path); return responses[path]; } }), team: null }, asked };
+}
+
+test('the daily report says when it builds while no report exists, and asks for no day', async () => {
+  const { ctx, asked } = reportContext({ '/api/insights/daily-reports': { days: [], timezone: 'America/Denver', builds_after_hour: 2 } });
+  const body = new FakeElement('div');
+  await reportScreen.render(body, ctx);
+  assert.deepEqual(asked, ['/api/insights/daily-reports']);
+  assert.ok(words(body).includes('No report yet.'));
+  assert.ok(words(body).includes('Today’s report builds after 2 AM America/Denver.'));
+  assert.equal(reportScreen.emptyWords({ builds_after_hour: 0, timezone: 'UTC' }), 'Today’s report builds after midnight UTC.');
+});
+
+test('the daily report shows the newest day, its takeaways, and every section, as text only', async () => {
+  const { ctx, asked } = reportContext({
+    '/api/insights/daily-reports': { days: [{ day: '2026-11-16' }, { day: '2026-11-15' }], timezone: 'America/Denver', builds_after_hour: 2 },
+    '/api/insights/daily-reports/2026-11-16': { day: '2026-11-16', data: REPORT },
+  });
+  const body = new FakeElement('div');
+  await reportScreen.render(body, ctx);
+  assert.deepEqual(asked, ['/api/insights/daily-reports', '/api/insights/daily-reports/2026-11-16']);
+  const text = words(body);
+  assert.ok(text.includes('160 runs, $776.25 spent, 2 runs failed.'));
+  assert.ok(text.includes('Monday, November 16'));
+  assert.ok(text.includes('160 runs, up 7% on the 7-day average of 150.'));
+  assert.ok(text.includes('vs the day before'));
+  assert.ok(text.includes('JSON parse failed at offset #'));
+  assert.ok(text.includes('42 of 42 dry runs left no finding and no artifact.'));
+  assert.ok(text.includes('acme/app#12 · <img src=x onerror=alert(1)>'));
+  assert.ok(text.includes('trigger.update: config.cron'));
+  assert.ok(text.includes('First report, so its 12 files are the baseline.'));
+  const links = tagged(body, 'a').map((node) => node.attributes.href);
+  assert.ok(links.includes('https://github.com/acme/app/pull/12'));
+  assert.ok(!links.some((href) => /javascript/.test(href || '')));
+  assert.ok(!tagged(body, 'img').length);
+  const picker = tagged(body, 'select')[0];
+  assert.deepEqual(tagged(picker, 'option').map((node) => node.attributes.value), ['2026-11-16', '2026-11-15']);
+});
+
+test('a report row from an older version, missing keys, still renders with empty sections', () => {
+  const nodes = reportScreen.draw({ day: '2026-11-10' }, {}, { aborted: false });
+  const holder = new FakeElement('div');
+  holder.append(...nodes);
+  const text = words(holder);
+  for (const line of ['Nothing stood out.', 'No runs in the 8 days to this one.', 'No step failed with an error.', 'No review rounds were recorded on this day.', 'No deploys on this day.']) {
+    assert.ok(text.includes(line), line);
+  }
+  assert.equal(reportScreen.answer({}), 'No numbers in this report.');
+  assert.equal(reportScreen.pickDay([{ day: '2026-11-16' }], '2026-11-01'), '2026-11-16');
+  assert.equal(reportScreen.prHref({ url: 'https://github.com/acme/app/pull/3' }), 'https://github.com/acme/app/pull/3');
+  assert.equal(reportScreen.prHref({ url: 'https://github.com.evil.test/acme/app/pull/3' }), null);
+  assert.equal(reportScreen.prHref({ url: 'https://github.com/acme/app/pull/3/../../x' }), null);
+});
+
+test('a tile can compare with a named period instead of a number of days', () => {
+  const node = tile({ measure: { label: 'Runs', unit: 'count', digits: 0, better: 'up', change: 'percent', def: 'Runs.' }, value: 160, previous: 140, days: 1, period: 'the day before' });
+  assert.ok(words(node).includes('vs the day before'));
+  assert.ok(words(node).includes('compared with the day before'));
+});

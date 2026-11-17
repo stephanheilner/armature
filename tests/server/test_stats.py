@@ -103,6 +103,18 @@ def test_day_boundaries_follow_the_zone():
     assert stats.day_start(datetime(2026, 10, 23).date(), denver) == at(23, 6)
 
 
+def test_a_dst_day_is_23_or_25_hours_long():
+    from datetime import date, timedelta
+    from zoneinfo import ZoneInfo
+    denver = ZoneInfo("America/Denver")
+
+    def length(day):
+        return stats.day_start(day + timedelta(days=1), denver) - stats.day_start(day, denver)
+    assert length(date(2026, 3, 8)) == timedelta(hours=23)
+    assert length(date(2026, 11, 1)) == timedelta(hours=25)
+    assert length(date(2026, 11, 16)) == timedelta(hours=24)
+
+
 def test_overview_counts_only_the_viewers_teams(engine, keyring, seeded):
     client, _ = _client(engine, keyring, seeded, "viewer")
     body = client.get("/api/overview").json()

@@ -1207,6 +1207,16 @@ fix_proposals = Table(
     CheckConstraint(_in("kind", FIX_KINDS), name="kind"),
 )
 
+# One instance-wide daily report per local day. No team_id: only an admin reads it, as with settings.
+daily_reports = Table(
+    "daily_reports", metadata,
+    _id(),
+    Column("day", Date, nullable=False),
+    Column("data", JSON),
+    _ts("created_at"),
+    UniqueConstraint("day"),
+)
+
 runner_keys = Table(
     "runner_keys", metadata,
     _id(),
