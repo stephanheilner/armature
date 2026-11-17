@@ -14,7 +14,7 @@ import re
 import stat
 from collections import defaultdict
 from collections.abc import Iterable
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -68,12 +68,19 @@ SUBJECT = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([0-9]{1,9})$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 VOLATILE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\b[0-9a-f]{7,40}\b|\d+",
                       re.IGNORECASE)
+CATCH_UP = 7
 ADMIN = rbac.Scope(all=True, team_ids=frozenset(), project_ids=frozenset(), visible_team_ids=frozenset())
 
 
 def target_day(now: datetime, zone: ZoneInfo) -> date:
     """The previous local day."""
     return now.astimezone(zone).date() - timedelta(days=1)
+
+
+def candidate_days(now: datetime, zone: ZoneInfo) -> list[date]:
+    """The last CATCH_UP local days, oldest first, so a day missed while the server was down still gets built."""
+    last = target_day(now, zone)
+    return [last - timedelta(days=i) for i in range(CATCH_UP - 1, -1, -1)]
 
 
 def due(now: datetime, day: date, zone: ZoneInfo) -> bool:
@@ -90,6 +97,12 @@ def _money(value: Any) -> float:
 
 def _iso(at: datetime | None) -> str | None:
     return at.isoformat() if at is not None else None
+
+
+def _local(at: datetime | None, zone: ZoneInfo) -> str | None:
+    if at is None:
+        return None
+    return (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).astimezone(zone).isoformat()
 
 
 def pr_link(subject: str | None) -> dict[str, Any] | None:
@@ -363,7 +376,7 @@ def _people(conn: Connection, ids: set[str]) -> dict[str, str]:
     return {r.id: r.display_name or r.username or "someone" for r in rows}
 
 
-def _versions(conn: Connection, start: datetime, end: datetime) -> list[dict[str, Any]]:
+def _versions(conn: Connection, start: datetime, end: datetime, zone: ZoneInfo) -> list[dict[str, Any]]:
     rows = conn.execute(select(versions.c.object_kind, versions.c.object_id, versions.c.version, versions.c.author_id,
                                versions.c.created_at, versions.c.note)
                         .where(versions.c.created_at >= start, versions.c.created_at < end)
@@ -375,7 +388,7 @@ def _versions(conn: Connection, start: datetime, end: datetime) -> list[dict[str
         select(documents.c.id, documents.c.kind, documents.c.key).where(documents.c.id.in_(ids)))} if ids else {}
     people = _people(conn, {r.author_id for r in rows if r.author_id})
     return [{"kind": r.object_kind, "name": names.get(r.object_id, r.object_id), "version": r.version,
-             "author": people.get(r.author_id) if r.author_id else None, "at": _iso(r.created_at),
+             "author": people.get(r.author_id) if r.author_id else None, "at": _local(r.created_at, zone),
              "note": _clean(r.note)} for r in rows][-LIST_MAX:]
 
 
@@ -391,7 +404,7 @@ def changed_keys(action: str, detail: Any) -> list[str]:
     return sorted(set(keys))
 
 
-def _config(conn: Connection, start: datetime, end: datetime) -> list[dict[str, Any]]:
+def _config(conn: Connection, start: datetime, end: datetime, zone: ZoneInfo) -> list[dict[str, Any]]:
     rows = conn.execute(select(audit.c.at, audit.c.action, audit.c.actor_id, audit.c.team_id, audit.c.target_id,
                                audit.c.detail)
                         .where(audit.c.at >= start, audit.c.at < end, audit.c.action.in_(CONFIG_ACTIONS))
@@ -400,7 +413,7 @@ def _config(conn: Connection, start: datetime, end: datetime) -> list[dict[str, 
     team_names = {r.id: r.name for r in conn.execute(select(teams.c.id, teams.c.name)
                                                      .where(teams.c.id.in_(team_ids)))} if team_ids else {}
     people = _people(conn, {r.actor_id for r in rows if r.actor_id})
-    return [{"at": _iso(r.at), "action": r.action, "team": team_names.get(r.team_id) if r.team_id else None,
+    return [{"at": _local(r.at, zone), "action": r.action, "team": team_names.get(r.team_id) if r.team_id else None,
              "actor": people.get(r.actor_id) if r.actor_id else None, "target": _clean(r.target_id),
              "keys": _clean(changed_keys(r.action, r.detail))} for r in rows][-LIST_MAX:]
 
@@ -473,8 +486,8 @@ def build(conn: Connection, day: date, cfg: ReportsConfig) -> dict[str, Any]:
         "version": VERSION, "day": day.isoformat(), "zone": settings["timezone"],
         "open_runs": sum(1 for r in day_runs if r.status in OPEN_RUNS),
         "headline": head, "findings": found, "learned": learned(head, found),
-        "changes": {"deploys": deploys(cfg, start, end, zone), "versions": _versions(conn, start, end),
-                    "config": _config(conn, start, end),
+        "changes": {"deploys": deploys(cfg, start, end, zone), "versions": _versions(conn, start, end, zone),
+                    "config": _config(conn, start, end, zone),
                     "fingerprint": fingerprint_diff(previous_fingerprint(conn, day), prints)},
         "fingerprint": prints,
     }

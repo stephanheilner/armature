@@ -222,14 +222,17 @@ def cluster(engine: Engine, team_id: str, now: datetime) -> dict[str, int]:
 
 
 def daily_report(engine: Engine, cfg: ReportsConfig, now: datetime) -> date | None:
-    """Build and store the previous local day's report once that day has been over for report.MARGIN, then write its
-    file. Returns the day it stored, or None when it was early, already stored, or another server stored it first."""
+    """Build and store the oldest missing report of the last report.CATCH_UP local days once that day has been over
+    for report.MARGIN, then write its file. Returns the day it stored, or None when it was early, already stored, or another server stored it first."""
     with engine.connect() as conn:
         zone = ZoneInfo(display.load(conn)["timezone"])
-        day = report.target_day(now, zone)
-        if not report.due(now, day, zone) or conn.execute(
-                select(daily_reports.c.id).where(daily_reports.c.day == day)).first() is not None:
+        days = [d for d in report.candidate_days(now, zone) if report.due(now, d, zone)]
+        stored = {r.day for r in conn.execute(select(daily_reports.c.day).where(daily_reports.c.day.in_(days)))} \
+            if days else set()
+        missing = [d for d in days if d not in stored]
+        if not missing:
             return None
+        day = missing[0]
         data = report.build(conn, day, cfg)
     try:
         with engine.begin() as conn, conn.begin_nested():
@@ -240,6 +243,8 @@ def daily_report(engine: Engine, cfg: ReportsConfig, now: datetime) -> date | No
         report_file.write(cfg.dir, day, report_file.render(data))
     except (OSError, report_file.Unsafe) as exc:
         log.error("the daily report for %s is stored but its file wasn't written: %s", day, exc)
+    except Exception as exc:  # the row is stored, so a render bug must still say which day lost its file
+        log.error("the daily report for %s is stored but its file wasn't rendered: %s", day, type(exc).__name__)
     return day
 
 
