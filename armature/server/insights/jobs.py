@@ -18,7 +18,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
-from sqlalchemy import Connection, Engine, delete, insert, select, update
+from sqlalchemy import Connection, Engine, delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from armature.server import broker, display, llm
@@ -222,17 +222,17 @@ def cluster(engine: Engine, team_id: str, now: datetime) -> dict[str, int]:
 
 
 def daily_report(engine: Engine, cfg: ReportsConfig, now: datetime) -> date | None:
-    """Build and store the oldest missing report of the last report.CATCH_UP local days once that day has been over
-    for report.MARGIN, then write its file. Returns the day it stored, or None when it was early, already stored, or another server stored it first."""
+    """Build and store the oldest day after the newest stored report, up to report.CATCH_UP days back, once that
+    day has been over for report.MARGIN, then write its file. With no report yet, only the previous local day. Returns the day it stored, or None when it was early, already stored, or another server stored it first."""
     with engine.connect() as conn:
         zone = ZoneInfo(display.load(conn)["timezone"])
-        days = [d for d in report.candidate_days(now, zone) if report.due(now, d, zone)]
-        stored = {r.day for r in conn.execute(select(daily_reports.c.day).where(daily_reports.c.day.in_(days)))} \
-            if days else set()
-        missing = [d for d in days if d not in stored]
-        if not missing:
+        newest = conn.execute(select(func.max(daily_reports.c.day))).scalar()
+        days = [report.target_day(now, zone)] if newest is None else [
+            d for d in report.candidate_days(now, zone) if d > newest]
+        days = [d for d in days if report.due(now, d, zone)]
+        if not days:
             return None
-        day = missing[0]
+        day = days[0]
         data = report.build(conn, day, cfg)
     try:
         with engine.begin() as conn, conn.begin_nested():

@@ -402,3 +402,9 @@ def test_only_an_admin_reads_the_reports(sqlite_engine, keyring, seeded, host):
     lead = _signed_in(sqlite_engine, keyring, clock, lead_id)
     assert lead.get("/api/insights/daily-reports").status_code == 403
     assert lead.get("/api/insights/daily-reports/2026-11-16").status_code == 403
+
+
+def test_days_missed_after_the_newest_report_are_built_oldest_first(sqlite_engine, seeded, host):
+    assert jobs.daily_report(sqlite_engine, host, NOW - timedelta(days=3)) == DAY - timedelta(days=3)
+    built = [jobs.daily_report(sqlite_engine, host, NOW) for _ in range(4)]
+    assert built == [DAY - timedelta(days=2), DAY - timedelta(days=1), DAY, None]
