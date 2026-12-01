@@ -580,7 +580,7 @@ component. It applies only to a `jira.create` with a crash label, so another
 workflow that files issues in the project, such as slack-intake, files them
 as before. The import also adds an S23 `schedule` trigger at `30 6 * * *`
 America/Denver, created disabled. Its inputs hold `first_run_top` (10) and,
-on iOS, `asc_min_submissions` (1) and `asc_min_weight` (5, a percentage).
+on iOS, `asc_min_submissions` (1) and `asc_min_weight` (5, a whole percentage). Each input may arrive as text and is read as a whole number.
 
 Dry-run test: `tests/server/test_migrate_crash_watch.py`, with the decisions
 in `tests/server/test_crash_triage.py` and the tools and dedup in

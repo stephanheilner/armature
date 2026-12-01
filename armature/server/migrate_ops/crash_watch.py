@@ -45,8 +45,8 @@ APPSTORE = f"""
     fail_as_value: true
     with:
       days: {DAYS}
-      min_submissions: "{{{{ asc_min_submissions | default({ASC_INPUTS['asc_min_submissions']}, true) }}}}"
-      min_weight: "{{{{ asc_min_weight | default({ASC_INPUTS['asc_min_weight']}, true) }}}}"
+      min_submissions: "{{{{ asc_min_submissions | default({ASC_INPUTS['asc_min_submissions']}, true) | int }}}}"
+      min_weight: "{{{{ asc_min_weight | default({ASC_INPUTS['asc_min_weight']}, true) | int }}}}"
     depends_on: []
 """
 
@@ -139,7 +139,7 @@ stages:
         seen: "{{{{ seen.count }}}}"
         filed_today: "{{{{ today.count }}}}"
         checked: "{{{{ fixed.checks }}}}"
-        first_run_top: "{{{{ first_run_top | default({INPUTS['first_run_top']}, true) }}}}"
+        first_run_top: "{{{{ first_run_top | default({INPUTS['first_run_top']}, true) | int }}}}"
     depends_on: [shipped, seen, today]
 
   - id: file

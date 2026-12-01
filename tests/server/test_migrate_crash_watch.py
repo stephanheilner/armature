@@ -368,8 +368,8 @@ def test_the_rendered_bodies_pin_every_source_limit(fs):
         assert {k for k, s in stages.items() if s.get("fail_as_value")} == (sources if len(sources) > 1 else set())
         if "appstore" in sources:
             assert stages["appstore"]["with"] == {
-                "days": 7, "min_submissions": "{{ asc_min_submissions | default(1, true) }}",
-                "min_weight": "{{ asc_min_weight | default(5, true) }}"}
+                "days": 7, "min_submissions": "{{ asc_min_submissions | default(1, true) | int }}",
+                "min_weight": "{{ asc_min_weight | default(5, true) | int }}"}
         assert "max_results" not in stages["issues"]["with"] and "max_results" not in stages["today"]["with"]
         assert stages["seen"]["with"]["max_results"] == 1
         assert "partition_source" in stages["file"] and stages["check"]["depends_on"] == ["file"]
@@ -400,3 +400,20 @@ def test_a_failed_appstore_read_fails_the_run_even_when_crashlytics_has_nothing_
         ops_harness.run_stored(sqlite_engine, fs["workflows"][fs["ios"]], {}, tmp_path, monkeypatch, vendor=vendor,
                                out=replay)
     assert _creates(replay) == []
+
+
+@pytest.mark.parametrize("platform", ["ios", "android"])
+def test_schedule_inputs_given_as_strings_reach_every_stage_as_numbers(sqlite_engine, fs, tmp_path, monkeypatch,
+                                                                       stubs, platform):
+    vendor = _vendor([_row(f"c{n:02d}", 100 - n, f"-[Crash c{n:02d}]") for n in range(12)])
+    inputs = {"first_run_top": "3"}
+    if platform == "ios":
+        _with_appstore(monkeypatch, vendor)
+        inputs.update(asc_min_submissions="1", asc_min_weight="5")
+    replay = ops_harness.run_stored(sqlite_engine, fs["workflows"][fs[platform]], inputs, tmp_path, monkeypatch,
+                                    vendor=vendor)
+    assert len(_creates(replay)) == 3
+    if platform == "ios":
+        assert replay.outputs["found"]["failed"] == []
+        [asked] = [c["params"] for c in replay.calls if c["tool"] == "appstore.clusters"]
+        assert asked == {"days": 7, "min_submissions": 1, "min_weight": 5}
