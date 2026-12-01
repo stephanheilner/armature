@@ -14,7 +14,7 @@ from typing import Any
 from armature.server import sanitize
 from armature.server.tools import Call
 from armature.server.vendors import VendorError
-from armature.server.vendors.appstore import Session
+from armature.server.vendors.appstore import DIAGNOSTIC_LOGS, Session
 
 BUILDS_MAX = 50
 RELEASES = 3
@@ -271,6 +271,14 @@ def _blamed(logs: Any) -> list[dict[str, Any]]:
     return []
 
 
+def _log_versions(logs: Any) -> list[str]:
+    """The app versions a signature's logs came from, newest log first as App Store Connect lists them."""
+    found = [_text(((entry.get("diagnosticMetaData") or {}) if isinstance(entry, dict) else {}).get("appVersion"))
+             for product in ((logs.get("productData") or []) if isinstance(logs, dict) else [])
+             for entry in ((product.get("diagnosticLogs") or []) if isinstance(product, dict) else [])]
+    return list(dict.fromkeys(v for v in found if v))
+
+
 def _diagnostics(asc: Session, builds: list[dict[str, Any]], min_weight: float, link: str) -> list[dict[str, Any]]:
     groups: dict[str, dict[str, Any]] = {}
     for build, kind in ((b, k) for b in builds for k in SOURCES):
@@ -299,9 +307,17 @@ def _diagnostics(asc: Session, builds: list[dict[str, Any]], min_weight: float, 
     for group in kept:
         signature_id = group.pop("signature_id")
         logs = asc.get(f"/v1/diagnosticSignatures/{signature_id}/logs", "/v1/diagnosticSignatures/{id}/logs",
-                       {"limit": 1}) if re.fullmatch(r"[A-Za-z0-9-]{1,128}", str(signature_id or "")) else {}
-        frames = _blamed(logs)
+                       {"limit": 1}, DIAGNOSTIC_LOGS) \
+            if re.fullmatch(r"[A-Za-z0-9-]{1,128}", str(signature_id or "")) else {}
         parsed = SYMBOL.match(group["title"].split(": ", 1)[-1])
+        frames = _blamed(logs)
+        # The heaviest stack can pass through the signature's frame without ending there, so start the frames at it.
+        named = next((n for n, f in enumerate(frames) if parsed and f["symbol"] == parsed.group(1)), 0)
+        frames = frames[named:]
+        logged = _log_versions(logs)
+        for version in group["versions"]:
+            if version["version"] == "unknown" and logged:
+                version["version"] = logged[0]
         group["frame"] = frames[0] if frames else _frame(parsed.group(1) if parsed else group["title"])
         group["frames"] = [_shown(f) for f in frames[:FRAMES_SHOWN]]
         group["title"] = group["frame"]["symbol"] or group["title"]

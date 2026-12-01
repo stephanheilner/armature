@@ -21,6 +21,9 @@ API = "https://api.appstoreconnect.apple.com"
 AUDIENCE = "appstoreconnect-v1"
 TIMEOUT = 30.0
 LIFETIME = 15 * 60
+JSON = "application/json"
+# Diagnostic logs answer 406 to anything else, application/json included.
+DIAGNOSTIC_LOGS = "application/vnd.apple.diagnostic-logs+json"
 BODY_MAX = 4 * 1024 * 1024
 KEY_ID = re.compile(r"^[A-Z0-9]{10}$")
 ISSUER_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -78,18 +81,18 @@ class Session:
     def __exit__(self, *exc: Any) -> None:
         self._http.close()
 
-    def get(self, path: str, what: str, params: dict[str, Any] | None = None) -> Any:
-        return self._get(f"{API}{path}", what, params)
+    def get(self, path: str, what: str, params: dict[str, Any] | None = None, accept: str = JSON) -> Any:
+        return self._get(f"{API}{path}", what, params, accept)
 
     def follow(self, link: Any, what: str) -> Any:
         """A list's next page. Only a link back to the API's own /v1/ paths is followed, so the token stays there."""
         if not isinstance(link, str) or not link.startswith(f"{API}/v1/"):
             raise VendorError(f"App Store Connect GET {what} answered with a next link elsewhere.")
-        return self._get(link, what, None)
+        return self._get(link, what, None, JSON)
 
-    def _get(self, url: str, what: str, params: dict[str, Any] | None) -> Any:
+    def _get(self, url: str, what: str, params: dict[str, Any] | None, accept: str) -> Any:
         response = call(self._http, "GET", url, f"App Store Connect GET {what}",
-                        headers={"Authorization": f"Bearer {self._bearer}", "Accept": "application/json"},
+                        headers={"Authorization": f"Bearer {self._bearer}", "Accept": accept},
                         params=params, stream=True)
         return json_of(response, f"App Store Connect GET {what}", BODY_MAX)
 

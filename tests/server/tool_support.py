@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs
 
@@ -35,6 +36,8 @@ STEPS = {"review": "github/post-review", "comment": "github/pr-comment", "check"
          "branch_review": "review/record-branch-review", "branch_mark": "review/record-branch-mark",
          "search": "jira/search", "clusters": "crashlytics/clusters", "contains": "github/release-contains",
          "appstore": "appstore/clusters", "plain": "local/thing"}
+# A real GET /v1/diagnosticSignatures/{id}/logs answer for one LAUNCHES and one HANGS signature, two logs each.
+ASC_LOGS = json.loads((Path(__file__).parent / "fixtures" / "appstore" / "diagnostic-logs.json").read_text())
 BODY = "name: tools\nstages:\n" + "".join(f"  - id: {step}\n    adapter: {ref}\n" for step, ref in STEPS.items())
 
 
@@ -319,7 +322,13 @@ class Vendors:
                 for d in self.asc_signatures[found.group(1)] if d["type"] == kind]})
         found = re.fullmatch(r"/v1/diagnosticSignatures/([^/]+)/logs", path)
         if found:
-            return httpx.Response(200, json=self.asc_logs.get(found.group(1), {"productData": []}))
+            if request.headers.get("accept") != "application/vnd.apple.diagnostic-logs+json":
+                return httpx.Response(406, json={"errors": [{"code": "NOT_ACCEPTABLE"}]})
+            kind = next((d["type"] for found_ in self.asc_signatures.values() for d in found_
+                         if d["id"] == found.group(1)), None)
+            answer = self.asc_logs.get(found.group(1)) or (ASC_LOGS[kind]["logs"] if kind in ASC_LOGS else None)
+            return httpx.Response(200, json=answer or {"productData": []},
+                                  headers={"content-type": "application/vnd.apple.diagnostic-logs+json"})
         if re.fullmatch(r"/v1/apps/\d+", path):
             return httpx.Response(200, json={"data": {"type": "apps", "id": "885982973", "attributes": self.asc_app}})
         return httpx.Response(404)

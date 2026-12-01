@@ -463,6 +463,7 @@ def test_a_merged_comment_naming_an_unrelated_pull_request_is_no_fix(app, run, v
 # App Store Connect.
 
 KEY_ID, ISSUER = "J78K7PW67R", "69a6de70-0000-47e3-e053-5b8c7c11a4d1"
+HANG = "tree: specialized static DBManager.executeStatements(_:silentInserts:resultsHandler:)"
 TEXT_LOG = """Process:               Tree [4120]
 Identifier:            org.familysearch.tree
 Incident Identifier:   8C1F0000-0000-0000-0000-00000000DEAD
@@ -520,7 +521,7 @@ def _asc_world(vendor):
                          {"id": "b3", "version": "5.7.2", "uploaded": "2026-10-20T10:00:00+00:00"},
                          {"id": "b2", "version": "5.7.1", "uploaded": "2026-10-10T10:00:00+00:00"}]
     vendor.asc_versions = [{"id": "v3", "version": "5.7.2", "build": "b3", "uploaded": "2026-10-20T10:00:00+00:00"},
-                           {"id": "v2", "version": "5.7.1", "build": "b2", "uploaded": "2026-10-10T10:00:00+00:00"},
+                           {"id": "v2", "version": None, "build": "b2", "uploaded": "2026-10-10T10:00:00+00:00"},
                            {"id": "v1", "version": "5.7.0", "build": "b1", "uploaded": "2026-09-10T10:00:00+00:00"},
                            {"id": "v0", "version": "5.6.9"}]
     vendor.asc_submissions = [
@@ -535,19 +536,12 @@ def _asc_world(vendor):
          "log": TEXT_LOG.replace("-[TreeView load] + 112 (TreeView.m:88)", "-[Other once] + 4 (Other.m:1)")},
         {"id": "s6", "created": "2026-10-01T09:00:00+00:00", "build": "b2", "log": TEXT_LOG}]
     vendor.asc_signatures = {
-        "b3": [{"id": "sig-h3", "type": "HANGS", "signature": "Tree: -[Tree draw] + 23", "weight": 20.0},
-               {"id": "sig-l3", "type": "LAUNCHES", "signature": "Tree: -[App boot] + 8", "weight": 98.0},
+        "b3": [{"id": "sig-h3", "type": "HANGS", "signature": HANG + " + 320", "weight": 20.0},
+               {"id": "sig-l3", "type": "LAUNCHES", "signature": "tree: -[FMResultSet internalStepWithError:] + 40",
+                "weight": 98.0},
                {"id": "sig-low", "type": "HANGS", "signature": "Tree: -[Tiny wait] + 1", "weight": 4.0},
                {"id": "sig-disk", "type": "DISK_WRITES", "signature": "Tree: -[Disk write] + 1", "weight": 90.0}],
-        "b2": [{"id": "sig-h2", "type": "HANGS", "signature": "Tree: -[Tree draw] + 31", "weight": 30.0}]}
-    leaf = {"symbolName": "-[Tree draw]", "fileName": "Tree.m", "lineNumber": "120", "binaryName": "Tree",
-            "isBlameFrame": True, "sampleCount": 40, "subFrames": [
-                {"symbolName": "CGContextFill", "binaryName": "CoreGraphics", "isBlameFrame": False,
-                 "sampleCount": 40, "subFrames": []}]}
-    root = {"symbolName": "main", "fileName": "main.m", "lineNumber": "9", "binaryName": "Tree", "isBlameFrame": True,
-            "sampleCount": 50, "subFrames": [leaf, {**leaf, "symbolName": "-[Rare]", "sampleCount": 2}]}
-    vendor.asc_logs = {"sig-h2": {"productData": [{"diagnosticLogs": [
-        {"callStackTree": [{"callStacks": [{"callStackRootFrames": [root]}]}]}]}]}}
+        "b2": [{"id": "sig-h2", "type": "HANGS", "signature": HANG + " + 31", "weight": 30.0}]}
 
 
 def test_appstore_clusters_group_testflight_crashes_and_weigh_hangs_and_launches(app, run, vendor, asc_connection,
@@ -576,12 +570,21 @@ def test_appstore_clusters_group_testflight_crashes_and_weigh_hangs_and_launches
     [hang] = by_source["hangs"]
     [launch] = by_source["launches"]
     assert re.fullmatch(r"asc-hang-[0-9a-f]{16}", hang["label"]) and launch["label"].startswith("asc-launch-")
-    assert hang["weight"] == 30.0 and [v["version"] for v in hang["versions"]] == ["5.7.2", "5.7.1"]
+    assert hang["weight"] == 30.0 and [v["version"] for v in hang["versions"]] == ["5.7.2", "5.7.4"]
     assert (hang["first_seen"], hang["last_seen"]) == ("2026-10-10T10:00:00+00:00", "2026-10-20T10:00:00+00:00")
     assert launch["weight"] == 98.0
-    assert hang["frame"] == {"symbol": "-[Tree draw]", "file": "Tree.m", "line": 120, "library": "Tree"}
-    assert hang["frames"] == ["-[Tree draw] (Tree.m:120)", "main (main.m:9)"]
-    assert launch["frame"]["symbol"] == "-[App boot]" and launch["frames"] == []
+    assert hang["frame"] == {"symbol": "specialized static DBManager.executeStatements(_:silentInserts:resultsHandler:)",
+                             "file": "DBManager.swift", "line": 436, "library": "tree"}
+    assert hang["frames"][:3] == [
+        "specialized static DBManager.executeStatements(_:silentInserts:resultsHandler:) (DBManager.swift:436)",
+        "static ModelDef.fetchInstances(statement:) (Model.swift:109)",
+        "static ModelDef.firstInstanceWhere(_:params:) (Model.swift:85)"]
+    assert launch["frame"] == {"symbol": "-[FMResultSet internalStepWithError:]", "file": "FMResultSet.m",
+                               "line": 183, "library": "tree"}
+    assert launch["frames"][1] == "-[FMResultSet nextWithError:] (FMResultSet.m:169)"
+    assert [v["version"] for v in launch["versions"]] == ["5.7.2"]
+    logs = [r for r in vendor.requests if r.url.path.endswith("/logs")]
+    assert {r.headers["accept"] for r in logs} == {"application/vnd.apple.diagnostic-logs+json"}
     assert found["labels"] == [c["label"] for c in found["clusters"]]
     text = json.dumps(found)
     for secret in ("example.com", "Mail me", "8C1F0000", "s1", "4120", "BEGIN"):
@@ -686,6 +689,16 @@ def test_two_launches_of_one_unsymbolicated_crash_file_under_one_label(app, run,
         "-[TreeView load] + 112 (TreeView.m:88)", "0x102f48b74")})
     [crash] = tool(app, run, "appstore", "appstore.clusters", {}).json()["clusters"]
     assert crash["users"] == 2 and crash["frame"]["symbol"] == "Tree + 297844"
+
+
+def test_diagnostic_logs_asked_for_as_plain_json_answer_406_and_fail_the_step(app, run, vendor, asc_connection,
+                                                                            monkeypatch):
+    from armature.server.vendors import appstore as asc_vendor
+    _asc_world(vendor)
+    monkeypatch.setattr(asc_vendor, "DIAGNOSTIC_LOGS", "application/json")
+    monkeypatch.setattr("armature.server.tools.appstore.DIAGNOSTIC_LOGS", "application/json")
+    response = tool(app, run, "appstore", "appstore.clusters", {})
+    assert response.status_code == 502 and "HTTP 406" in response.text
 
 
 def test_crashlytics_clusters_link_to_their_console_page(app, run, vendor, gcp_connection):
